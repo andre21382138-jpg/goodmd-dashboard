@@ -490,6 +490,7 @@ export default function SalesInputPage({ profile }) {
         // 매장재고 자동 차감 — 본사 택배요청(hq)만 제외 (강좌매출도 실물 상품이 출고되므로 차감)
         const prod = allProducts.find(p => String(p.id) === String(l.productId));
         if (prod?.code && dType !== 'hq') {
+          const qty = Number(l.quantity) || 0;
           const { data: stockRow } = await supabase.from('store_stock')
             .select('id, stock_qty')
             .eq('store_name',  storeName)
@@ -497,10 +498,23 @@ export default function SalesInputPage({ profile }) {
             .eq('product_code', prod.code)
             .maybeSingle();
           if (stockRow) {
-            const newQty = (stockRow.stock_qty||0) - (Number(l.quantity)||0);  // 음수 허용(재고 부족분 마이너스 표시)
-            await supabase.from('store_stock')
+            const newQty = (stockRow.stock_qty||0) - qty;  // 음수 허용(재고 부족분 마이너스 표시)
+            const { error: stkErr } = await supabase.from('store_stock')
               .update({ stock_qty: newQty, updated_at: new Date().toISOString() })
               .eq('id', stockRow.id);
+            if (stkErr) toast(`'${prod.name}' 재고 차감 실패 — 재고관리에서 확인해주세요`, 'err');
+          } else {
+            // 재고 행이 아직 없는 경우(예: 발주 입고 전 선판매)에도 음수 행을 만들어 둔다.
+            // 이후 발주 입고가 +수량으로 가산되면 수량이 정확히 맞는다. (발주 입고 로직의 거울)
+            const { error: insErr } = await supabase.from('store_stock').insert({
+              store_name:  storeName,
+              branch_name: branchName,
+              product_code: prod.code,
+              product_name: prod.name,
+              stock_qty: -qty,
+              updated_at: new Date().toISOString(),
+            });
+            if (insErr) toast(`'${prod.name}' 재고 행 생성 실패 — 재고관리에서 확인해주세요`, 'err');
           }
         }
       }
