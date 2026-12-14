@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { supabase } from '../../lib/supabase';
 import { toast } from '../../lib/utils';
 import ProductPicker from './ProductPicker';
@@ -13,6 +13,12 @@ const fmtDate = (s) => (s ? String(s).slice(0, 10).replace(/-/g, '.').slice(5) :
 const normCode = (v) => String(v ?? '').trim().replace(/\.0+$/, '');
 // 접미사(_N) 제거한 기본 코드
 const baseCode = (v) => normCode(v).split('_')[0].trim();
+// YYYYMMDD(또는 2026-12-02 등) → YYYY-MM-DD
+const parseYmd = (v) => {
+  const s = String(v ?? '').trim().replace(/[^0-9]/g, '');
+  if (s.length !== 8) return '';
+  return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+};
 
 export default function CwOutboundPage({ profile }) {
   const [tab, setTab]           = useState('manual'); // 'manual' | 'excel'
@@ -31,9 +37,10 @@ export default function CwOutboundPage({ profile }) {
   const [memo, setMemo]         = useState('');
 
   // ── 엑셀등록 상태 ──
-  const [exDate, setExDate]     = useState(todayStr());
+  const [exFrom, setExFrom]     = useState(''); // 기간 시작(포함)
+  const [exTo, setExTo]         = useState(''); // 기간 종료(포함)
   const [exBusy, setExBusy]     = useState(false);
-  const [exParsed, setExParsed] = useState(null); // {rows, newStoreNames, matched, unmatched, totalQty, maxSort}
+  const [exParsed, setExParsed] = useState(null); // {rows:[{store,code,name,qty,date,product,matched}], existingStores:Set, maxSort, sheetName, minDate, maxDate}
   const exFileRef = useRef(null);
 
   const fetchAll = useCallback(async () => {
@@ -78,7 +85,7 @@ export default function CwOutboundPage({ profile }) {
     fetchAll();
   };
 
-  // ── 엑셀 파싱(미리보기) — '집계데이터' 시트, 상품코드 기준 매칭 ──
+  // ── 엑셀 파싱(미리보기) — '집계데이터' 시트, 상품코드 기준 매칭, 일자는 행별 ──
   const handleExcelFile = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -101,23 +108,26 @@ export default function CwOutboundPage({ profile }) {
       if (hi === -1) { toast("헤더(상품코드 컬럼)를 찾지 못했습니다 — '집계데이터' 시트가 맞는지 확인해주세요", 'err'); setExBusy(false); return; }
       const header = data[hi].map(norm);
       const col = (...names) => { for (const n of names) { const idx = header.findIndex(h => h === norm(n)); if (idx !== -1) return idx; } return -1; };
+      const cDate  = col('일자', '날짜');
       const cStore = col('사업장명', '사업장');
       const cCode  = col('상품코드');
       const cName  = col('상품명', '품명');
       const cQty   = col('매입수량', '수량', '출고수량');
       if (cCode === -1 || cQty === -1) { toast('상품코드 또는 매입수량 컬럼을 찾지 못했습니다', 'err'); setExBusy(false); return; }
+      if (cDate === -1) { toast('일자 컬럼을 찾지 못했습니다', 'err'); setExBusy(false); return; }
 
-      // 유효 행 추출 (수량 0/빈칸 제외, 음수는 그대로 유지)
+      // 유효 행 추출 (수량 0/빈칸·일자 없는 행 제외, 음수는 그대로 유지)
       const raw = [];
       for (let i = hi + 1; i < data.length; i++) {
         const r = data[i] || [];
+        const dt    = parseYmd(r[cDate]);
         const store = cStore !== -1 ? String(r[cStore] ?? '').trim() : '';
         const code  = normCode(r[cCode]);
         const name  = cName !== -1 ? String(r[cName] ?? '').trim() : '';
         const q     = Number(r[cQty]);
-        if (!code || !store) continue;
+        if (!dt || !code || !store) continue;
         if (!Number.isFinite(q) || q === 0) continue;
-        raw.push({ store, code, name, qty: q });
+        raw.push({ date: dt, store, code, name, qty: q });
       }
       if (!raw.length) { toast('등록 가능한 데이터 행이 없습니다', 'err'); setExBusy(false); return; }
 
@@ -138,18 +148,17 @@ export default function CwOutboundPage({ profile }) {
 
       // 기존 매장
       const { data: st } = await supabase.from('cw_stores').select('id, name, sort_no');
-      const storeSet = new Set((st || []).map(s => String(s.name).trim()));
-      const newStoreNames = [...new Set(raw.map(r => r.store).filter(s => !storeSet.has(s)))];
+      const existingStores = new Set((st || []).map(s => String(s.name).trim()));
       const maxSort = Math.max(0, ...(st || []).map(s => s.sort_no || 0));
 
-      let matched = 0, unmatched = 0, totalQty = 0;
       const rows = raw.map(r => {
         const p = findP(r.code);
-        if (p) matched++; else unmatched++;
-        totalQty += r.qty;
         return { ...r, product: p, matched: !!p };
       });
-      setExParsed({ rows, newStoreNames, matched, unmatched, totalQty, maxSort, sheetName });
+      const dates = rows.map(r => r.date).sort();
+      const minDate = dates[0], maxDate = dates[dates.length - 1];
+      setExParsed({ rows, existingStores, maxSort, sheetName, minDate, maxDate });
+      setExFrom(minDate); setExTo(maxDate); // 기본 기간 = 파일 전체 범위
     } catch (err) {
       toast('파일 처리 오류: ' + (err.message || err), 'err');
     } finally {
@@ -157,24 +166,40 @@ export default function CwOutboundPage({ profile }) {
     }
   };
 
+  // 기간 필터 적용 결과(미리보기/커밋 공용)
+  const exView = useMemo(() => {
+    if (!exParsed) return null;
+    const inRange = (d) => (!exFrom || d >= exFrom) && (!exTo || d <= exTo);
+    const rows = exParsed.rows.filter(r => inRange(r.date));
+    const matched = rows.filter(r => r.matched);
+    const newStores = [...new Set(matched.map(r => r.store).filter(s => !exParsed.existingStores.has(s)))];
+    return {
+      rows,
+      matchedCount: matched.length,
+      unmatchedCount: rows.length - matched.length,
+      totalQty: rows.reduce((a, r) => a + r.qty, 0),
+      excluded: exParsed.rows.length - rows.length,
+      newStores,
+    };
+  }, [exParsed, exFrom, exTo]);
+
   // ── 엑셀 등록 커밋 ──
   const commitExcel = async () => {
-    if (!exParsed || exBusy) return;
-    if (!exDate) { toast('날짜를 선택하세요', 'err'); return; }
-    const toInsert = exParsed.rows.filter(r => r.matched);
-    if (!toInsert.length) { toast('매칭된 행이 없습니다', 'err'); return; }
+    if (!exParsed || !exView || exBusy) return;
+    const toInsert = exView.rows.filter(r => r.matched);
+    if (!toInsert.length) { toast('기간 내 매칭된 행이 없습니다', 'err'); return; }
     if (!window.confirm(
-      `매칭된 ${toInsert.length}건을 ${exDate} 출고로 등록합니다.` +
-      (exParsed.newStoreNames.length ? `\n신규 매장 ${exParsed.newStoreNames.length}곳이 생성됩니다.` : '') +
-      (exParsed.unmatched ? `\n미매칭 ${exParsed.unmatched}건은 제외됩니다.` : '') +
-      `\n\n※ 같은 파일을 두 번 올리면 중복 등록되니 주의하세요.\n계속하시겠습니까?`
+      `${exFrom} ~ ${exTo} 기간의 매칭 ${toInsert.length}건을 출고로 등록합니다(각 행의 일자 적용).` +
+      (exView.newStores.length ? `\n신규 매장 ${exView.newStores.length}곳이 생성됩니다.` : '') +
+      (exView.unmatchedCount ? `\n미매칭 ${exView.unmatchedCount}건은 제외됩니다.` : '') +
+      `\n\n※ 같은 데이터를 두 번 올리면 중복 등록되니 주의하세요.\n계속하시겠습니까?`
     )) return;
 
     setExBusy(true);
     try {
       // 1) 신규 매장 생성
-      if (exParsed.newStoreNames.length) {
-        const payload = exParsed.newStoreNames.map((name, i) => ({ name, sort_no: exParsed.maxSort + i + 1 }));
+      if (exView.newStores.length) {
+        const payload = exView.newStores.map((name, i) => ({ name, sort_no: exParsed.maxSort + i + 1 }));
         const { error: se } = await supabase.from('cw_stores').upsert(payload, { onConflict: 'name', ignoreDuplicates: true });
         if (se) { toast('매장 생성 실패: ' + se.message, 'err'); setExBusy(false); return; }
       }
@@ -182,16 +207,15 @@ export default function CwOutboundPage({ profile }) {
       const { data: st } = await supabase.from('cw_stores').select('id, name');
       const storeMap = new Map((st || []).map(s => [String(s.name).trim(), s.id]));
 
-      // 3) 출고 insert 구성
+      // 3) 출고 insert 구성 (entry_date = 각 행의 일자)
       const inserts = [];
-      for (const r of exParsed.rows) {
-        if (!r.matched) continue;
+      for (const r of toInsert) {
         const sid = storeMap.get(r.store);
         if (!sid) continue;
         inserts.push({
           product_id: r.product.id, store_id: sid,
           qty: r.qty, bonus: 0, disposal: 0,
-          memo: null, entry_date: exDate, created_by: profile?.id || null,
+          memo: null, entry_date: r.date, created_by: profile?.id || null,
         });
       }
 
@@ -204,7 +228,7 @@ export default function CwOutboundPage({ profile }) {
         if (error) fail += slice.length; else ok += slice.length;
       }
       toast(`출고 등록 완료 — 성공 ${ok}건${fail ? `, 실패 ${fail}건` : ''}`, fail ? 'err' : 'ok');
-      setExParsed(null);
+      setExParsed(null); setExFrom(''); setExTo('');
       fetchAll();
     } catch (err) {
       toast('등록 오류: ' + (err.message || err), 'err');
@@ -272,33 +296,50 @@ export default function CwOutboundPage({ profile }) {
           <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 14, lineHeight: 1.6 }}>
             납품 집계 엑셀의 <b>'집계데이터'</b> 시트를 그대로 업로드합니다. <b>상품코드</b>로 제품을 매칭하고,
             엑셀의 <b>사업장명</b>은 매장으로 자동 등록(없으면 생성)되며, <b>매입수량</b>이 출고 수량으로 들어갑니다
-            (음수는 반품으로 재고 복원). 날짜는 아래에서 선택한 날짜가 전체에 적용됩니다.
+            (음수는 반품으로 재고 복원). 날짜는 <b>각 행의 일자</b>가 그대로 적용되고, 아래 <b>기간</b>으로 등록 범위를 좁힐 수 있습니다
+            (여러 날짜를 한 파일로 몰아서 등록 가능).
           </div>
-          <div className="form-group">
-            <label>출고 기록일</label>
-            <input className="input" type="date" value={exDate} onChange={e => setExDate(e.target.value)} style={{ maxWidth: 200 }} />
-          </div>
+
           <input ref={exFileRef} type="file" accept=".xls,.xlsx" style={{ display: 'none' }} onChange={handleExcelFile} />
           <button className="btn btn-s" onClick={() => exFileRef.current?.click()} disabled={exBusy}>
             {exBusy ? '처리 중…' : '📂 엑셀 파일 선택'}
           </button>
 
-          {exParsed && (
+          {exParsed && exView && (
             <div style={{ marginTop: 16 }}>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 13, marginBottom: 10 }}>
-                <span className="badge">시트 {exParsed.sheetName}</span>
-                <span className="badge">인식 {num(exParsed.rows.length)}건</span>
-                <span className="badge" style={{ background: 'var(--ok-bg, #e8f5e9)', color: 'var(--ok, #2e7d32)' }}>매칭 {num(exParsed.matched)}건</span>
-                {exParsed.unmatched > 0 &&
-                  <span className="badge" style={{ background: '#fdecea', color: 'var(--danger)' }}>미매칭 {num(exParsed.unmatched)}건</span>}
-                {exParsed.newStoreNames.length > 0 &&
-                  <span className="badge badge-store">신규매장 {exParsed.newStoreNames.length}곳</span>}
-                <span className="badge">합계수량 {num(exParsed.totalQty)}</span>
+              <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 6 }}>
+                파일 전체 기간: <b>{exParsed.minDate}</b> ~ <b>{exParsed.maxDate}</b>
+              </div>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 12 }}>
+                <div className="form-group" style={{ margin: 0 }}>
+                  <label>시작일</label>
+                  <input className="input" type="date" value={exFrom} min={exParsed.minDate} max={exParsed.maxDate}
+                    onChange={e => setExFrom(e.target.value)} style={{ maxWidth: 170 }} />
+                </div>
+                <div className="form-group" style={{ margin: 0 }}>
+                  <label>종료일</label>
+                  <input className="input" type="date" value={exTo} min={exParsed.minDate} max={exParsed.maxDate}
+                    onChange={e => setExTo(e.target.value)} style={{ maxWidth: 170 }} />
+                </div>
+                <button className="btn btn-s" style={{ height: 38 }}
+                  onClick={() => { setExFrom(exParsed.minDate); setExTo(exParsed.maxDate); }}>전체 기간</button>
               </div>
 
-              {exParsed.newStoreNames.length > 0 && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 13, marginBottom: 10 }}>
+                <span className="badge">시트 {exParsed.sheetName}</span>
+                <span className="badge" style={{ background: '#e8f5e9', color: '#2e7d32' }}>매칭 {num(exView.matchedCount)}건</span>
+                {exView.unmatchedCount > 0 &&
+                  <span className="badge" style={{ background: '#fdecea', color: 'var(--danger)' }}>미매칭 {num(exView.unmatchedCount)}건</span>}
+                {exView.excluded > 0 &&
+                  <span className="badge" style={{ background: 'var(--bg3)', color: 'var(--text2)' }}>기간외 제외 {num(exView.excluded)}건</span>}
+                {exView.newStores.length > 0 &&
+                  <span className="badge badge-store">신규매장 {exView.newStores.length}곳</span>}
+                <span className="badge">합계수량 {num(exView.totalQty)}</span>
+              </div>
+
+              {exView.newStores.length > 0 && (
                 <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 8 }}>
-                  <b>신규 생성 매장:</b> {exParsed.newStoreNames.join(', ')}
+                  <b>신규 생성 매장:</b> {exView.newStores.join(', ')}
                 </div>
               )}
 
@@ -306,16 +347,20 @@ export default function CwOutboundPage({ profile }) {
                 <table>
                   <thead>
                     <tr>
+                      <th style={{ width: 70 }}>일자</th>
                       <th style={{ width: 120 }}>매장(사업장)</th>
-                      <th style={{ width: 120 }}>상품코드</th>
+                      <th style={{ width: 110 }}>상품코드</th>
                       <th>매칭 제품</th>
-                      <th className="r" style={{ width: 60 }}>수량</th>
-                      <th style={{ width: 70 }}>상태</th>
+                      <th className="r" style={{ width: 56 }}>수량</th>
+                      <th style={{ width: 64 }}>상태</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {exParsed.rows.map((r, i) => (
+                    {exView.rows.length === 0 ? (
+                      <tr><td colSpan={6} className="empty">선택한 기간에 데이터가 없습니다</td></tr>
+                    ) : exView.rows.map((r, i) => (
                       <tr key={i} style={!r.matched ? { background: '#fdecea' } : undefined}>
+                        <td className="mono" style={{ fontSize: 12 }}>{fmtDate(r.date)}</td>
                         <td style={{ fontSize: 12 }}>{r.store}</td>
                         <td className="mono" style={{ fontSize: 12 }}>{r.code}</td>
                         <td style={{ fontSize: 12, fontWeight: 600 }}>
@@ -324,7 +369,7 @@ export default function CwOutboundPage({ profile }) {
                         <td className="r" style={{ color: r.qty < 0 ? 'var(--danger)' : 'var(--text)' }}>{num(r.qty)}</td>
                         <td>
                           {r.matched
-                            ? <span style={{ color: 'var(--ok, #2e7d32)', fontSize: 12 }}>매칭</span>
+                            ? <span style={{ color: '#2e7d32', fontSize: 12 }}>매칭</span>
                             : <span style={{ color: 'var(--danger)', fontSize: 12, fontWeight: 700 }}>미매칭</span>}
                         </td>
                       </tr>
@@ -334,14 +379,14 @@ export default function CwOutboundPage({ profile }) {
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                <button className="btn btn-s" style={{ flex: 1, justifyContent: 'center' }} onClick={() => setExParsed(null)} disabled={exBusy}>취소</button>
-                <button className="btn btn-p" style={{ flex: 2, justifyContent: 'center' }} onClick={commitExcel} disabled={exBusy || exParsed.matched === 0}>
-                  {exBusy ? '등록 중…' : `📤 매칭 ${num(exParsed.matched)}건 출고 등록`}
+                <button className="btn btn-s" style={{ flex: 1, justifyContent: 'center' }} onClick={() => { setExParsed(null); setExFrom(''); setExTo(''); }} disabled={exBusy}>취소</button>
+                <button className="btn btn-p" style={{ flex: 2, justifyContent: 'center' }} onClick={commitExcel} disabled={exBusy || exView.matchedCount === 0}>
+                  {exBusy ? '등록 중…' : `📤 기간 매칭 ${num(exView.matchedCount)}건 출고 등록`}
                 </button>
               </div>
-              {exParsed.unmatched > 0 && (
+              {exView.unmatchedCount > 0 && (
                 <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 8 }}>
-                  미매칭 {exParsed.unmatched}건(빨간 행)은 창원 제품마스터에 해당 코드가 없어 제외됩니다. 필요하면 제품현황에서 먼저 등록 후 다시 업로드하세요.
+                  미매칭 {exView.unmatchedCount}건(빨간 행)은 창원 제품마스터에 해당 코드가 없어 제외됩니다. 필요하면 제품현황에서 먼저 등록 후 다시 업로드하세요.
                 </div>
               )}
             </div>
