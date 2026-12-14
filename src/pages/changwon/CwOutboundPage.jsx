@@ -37,10 +37,11 @@ export default function CwOutboundPage({ profile }) {
   const [memo, setMemo]         = useState('');
 
   // ── 엑셀등록 상태 ──
-  const [exFrom, setExFrom]     = useState(''); // 기간 시작(포함)
-  const [exTo, setExTo]         = useState(''); // 기간 종료(포함)
+  const [exFrom, setExFrom]     = useState(todayStr()); // 기간 시작(포함)
+  const [exTo, setExTo]         = useState(todayStr()); // 기간 종료(포함) = 등록일자
   const [exBusy, setExBusy]     = useState(false);
-  const [exParsed, setExParsed] = useState(null); // {rows:[{store,code,name,qty,date,product,matched}], existingStores:Set, maxSort, sheetName, minDate, maxDate}
+  const [exParsed, setExParsed] = useState(null); // {rows, existingStores:Set, maxSort, sheetName, minDate, maxDate}
+  const [umNames, setUmNames]   = useState({});   // 미등록 품목 상품명 편집값 {code: name}
   const exFileRef = useRef(null);
 
   const fetchAll = useCallback(async () => {
@@ -85,12 +86,29 @@ export default function CwOutboundPage({ profile }) {
     fetchAll();
   };
 
+  // 제품 매칭기 — erp_code / out_code (각각 정확 + 접미사 제거 기본코드)
+  const buildMatcher = async () => {
+    const { data: prods } = await supabase.from('cw_products')
+      .select('id, erp_code, out_code, product_name').eq('active', true);
+    const erpExact = new Map(), outExact = new Map(), erpBase = new Map(), outBase = new Map();
+    for (const p of (prods || [])) {
+      const erp = normCode(p.erp_code), out = normCode(p.out_code);
+      if (erp) { if (!erpExact.has(erp)) erpExact.set(erp, p); const b = baseCode(erp); if (b && !erpBase.has(b)) erpBase.set(b, p); }
+      if (out) { if (!outExact.has(out)) outExact.set(out, p); const b = baseCode(out); if (b && !outBase.has(b)) outBase.set(b, p); }
+    }
+    return (code) => {
+      const b = baseCode(code);
+      return erpExact.get(code) || outExact.get(code) || erpBase.get(code) || outBase.get(code)
+        || erpBase.get(b) || outBase.get(b) || null;
+    };
+  };
+
   // ── 엑셀 파싱(미리보기) — '집계데이터' 시트, 상품코드 기준 매칭, 일자는 행별 ──
   const handleExcelFile = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setExBusy(true); setExParsed(null);
+    setExBusy(true); setExParsed(null); setUmNames({});
     try {
       const XLSX = await import('xlsx');
       const buf = await file.arrayBuffer();
@@ -131,20 +149,7 @@ export default function CwOutboundPage({ profile }) {
       }
       if (!raw.length) { toast('등록 가능한 데이터 행이 없습니다', 'err'); setExBusy(false); return; }
 
-      // 제품 매칭 맵 — erp_code / out_code (각각 정확 + 접미사 제거 기본코드)
-      const { data: prods } = await supabase.from('cw_products')
-        .select('id, erp_code, out_code, product_name').eq('active', true);
-      const erpExact = new Map(), outExact = new Map(), erpBase = new Map(), outBase = new Map();
-      for (const p of (prods || [])) {
-        const erp = normCode(p.erp_code), out = normCode(p.out_code);
-        if (erp) { if (!erpExact.has(erp)) erpExact.set(erp, p); const b = baseCode(erp); if (b && !erpBase.has(b)) erpBase.set(b, p); }
-        if (out) { if (!outExact.has(out)) outExact.set(out, p); const b = baseCode(out); if (b && !outBase.has(b)) outBase.set(b, p); }
-      }
-      const findP = (code) => {
-        const b = baseCode(code);
-        return erpExact.get(code) || outExact.get(code) || erpBase.get(code) || outBase.get(code)
-          || erpBase.get(b) || outBase.get(b) || null;
-      };
+      const findP = await buildMatcher();
 
       // 기존 매장
       const { data: st } = await supabase.from('cw_stores').select('id, name, sort_no');
@@ -156,11 +161,42 @@ export default function CwOutboundPage({ profile }) {
         return { ...r, product: p, matched: !!p };
       });
       const dates = rows.map(r => r.date).sort();
-      const minDate = dates[0], maxDate = dates[dates.length - 1];
-      setExParsed({ rows, existingStores, maxSort, sheetName, minDate, maxDate });
-      setExFrom(minDate); setExTo(maxDate); // 기본 기간 = 파일 전체 범위
+      setExParsed({ rows, existingStores, maxSort, sheetName, minDate: dates[0], maxDate: dates[dates.length - 1] });
+      // 기간은 사용자가 먼저 고른 값 유지(덮어쓰지 않음)
     } catch (err) {
       toast('파일 처리 오류: ' + (err.message || err), 'err');
+    } finally {
+      setExBusy(false);
+    }
+  };
+
+  // 제품 재매칭 (미등록 품목 등록 후 호출)
+  const rematch = async () => {
+    const findP = await buildMatcher();
+    setExParsed(prev => prev
+      ? { ...prev, rows: prev.rows.map(r => { const p = findP(r.code); return { ...r, product: p, matched: !!p }; }) }
+      : prev);
+  };
+
+  // 미등록 품목 제품마스터 등록 (1건 또는 여러 건)
+  const registerProducts = async (items) => {
+    if (exBusy || !items.length) return;
+    setExBusy(true);
+    try {
+      const { data: mx } = await supabase.from('cw_products').select('sort_no').order('sort_no', { ascending: false }).limit(1);
+      let nextSort = ((mx && mx[0] && mx[0].sort_no) || 0) + 1;
+      const payload = items.map(it => ({
+        erp_code: it.code,
+        product_name: ((umNames[it.code] ?? it.name) || '').trim() || it.code,
+        sort_no: nextSort++,
+      }));
+      const { error } = await supabase.from('cw_products').insert(payload);
+      if (error) { toast('제품 등록 실패: ' + error.message, 'err'); setExBusy(false); return; }
+      toast(`${payload.length}개 제품 등록 완료 — 재매칭합니다`, 'ok');
+      await rematch();
+      fetchAll();
+    } catch (err) {
+      toast('제품 등록 오류: ' + (err.message || err), 'err');
     } finally {
       setExBusy(false);
     }
@@ -173,6 +209,12 @@ export default function CwOutboundPage({ profile }) {
     const rows = exParsed.rows.filter(r => inRange(r.date));
     const matched = rows.filter(r => r.matched);
     const newStores = [...new Set(matched.map(r => r.store).filter(s => !exParsed.existingStores.has(s)))];
+    const um = new Map();
+    for (const r of rows) {
+      if (r.matched) continue;
+      const e = um.get(r.code) || { code: r.code, name: r.name, count: 0, qty: 0 };
+      e.count += 1; e.qty += r.qty; um.set(r.code, e);
+    }
     return {
       rows,
       matchedCount: matched.length,
@@ -180,6 +222,7 @@ export default function CwOutboundPage({ profile }) {
       totalQty: rows.reduce((a, r) => a + r.qty, 0),
       excluded: exParsed.rows.length - rows.length,
       newStores,
+      unmatchedList: [...um.values()],
     };
   }, [exParsed, exFrom, exTo]);
 
@@ -208,7 +251,7 @@ export default function CwOutboundPage({ profile }) {
       const { data: st } = await supabase.from('cw_stores').select('id, name');
       const storeMap = new Map((st || []).map(s => [String(s.name).trim(), s.id]));
 
-      // 3) 출고 insert 구성 (entry_date = 각 행의 일자)
+      // 3) 출고 insert 구성 (entry_date = 종료일)
       const inserts = [];
       for (const r of toInsert) {
         const sid = storeMap.get(r.store);
@@ -229,7 +272,7 @@ export default function CwOutboundPage({ profile }) {
         if (error) fail += slice.length; else ok += slice.length;
       }
       toast(`출고 등록 완료 — 성공 ${ok}건${fail ? `, 실패 ${fail}건` : ''}`, fail ? 'err' : 'ok');
-      setExParsed(null); setExFrom(''); setExTo('');
+      setExParsed(null); setUmNames({});
       fetchAll();
     } catch (err) {
       toast('등록 오류: ' + (err.message || err), 'err');
@@ -295,35 +338,35 @@ export default function CwOutboundPage({ profile }) {
         <div className="card">
           <div className="card-label">엑셀 일괄 출고 등록</div>
           <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 14, lineHeight: 1.6 }}>
-            납품 집계 엑셀의 <b>'집계데이터'</b> 시트를 그대로 업로드합니다. <b>상품코드</b>로 제품을 매칭하고,
-            엑셀의 <b>사업장명</b>은 매장으로 자동 등록(없으면 생성)되며, <b>매입수량</b>이 출고 수량으로 들어갑니다
-            (음수는 반품으로 재고 복원). 아래 <b>기간</b>으로 등록할 행을 고르고(각 행의 일자 기준), 선택한 출고는 모두
-            <b>종료일자</b>로 등록됩니다 (여러 날짜를 한 파일로 몰아서 등록 가능).
+            ① 먼저 <b>기간(시작일~종료일)</b>을 고르고 ② 납품 집계 엑셀의 <b>'집계데이터'</b> 시트를 업로드하세요.
+            <b>상품코드</b>로 제품을 매칭하고, <b>사업장명</b>은 매장으로 자동 등록(없으면 생성), <b>매입수량</b>이 출고 수량으로 들어갑니다
+            (음수는 반품으로 재고 복원). 기간 내 출고는 모두 <b>종료일자</b>로 등록됩니다.
           </div>
 
+          {/* 1. 기간(날짜) 선택 — 먼저 */}
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 14 }}>
+            <div className="form-group" style={{ margin: 0 }}>
+              <label>시작일</label>
+              <input className="input" type="date" value={exFrom} onChange={e => setExFrom(e.target.value)} style={{ maxWidth: 170 }} />
+            </div>
+            <div className="form-group" style={{ margin: 0 }}>
+              <label>종료일 (= 등록일자)</label>
+              <input className="input" type="date" value={exTo} onChange={e => setExTo(e.target.value)} style={{ maxWidth: 170 }} />
+            </div>
+          </div>
+
+          {/* 2. 파일 선택 */}
           <input ref={exFileRef} type="file" accept=".xls,.xlsx" style={{ display: 'none' }} onChange={handleExcelFile} />
           <button className="btn btn-s" onClick={() => exFileRef.current?.click()} disabled={exBusy}>
-            {exBusy ? '처리 중…' : '📂 엑셀 파일 선택'}
+            {exBusy ? '처리 중…' : '📂 엑셀 파일 선택 / 업로드'}
           </button>
 
           {exParsed && exView && (
             <div style={{ marginTop: 16 }}>
-              <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 6 }}>
+              <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                 파일 전체 기간: <b>{exParsed.minDate}</b> ~ <b>{exParsed.maxDate}</b>
-              </div>
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 12 }}>
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label>시작일</label>
-                  <input className="input" type="date" value={exFrom} min={exParsed.minDate} max={exParsed.maxDate}
-                    onChange={e => setExFrom(e.target.value)} style={{ maxWidth: 170 }} />
-                </div>
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label>종료일 (= 등록일자)</label>
-                  <input className="input" type="date" value={exTo} min={exParsed.minDate} max={exParsed.maxDate}
-                    onChange={e => setExTo(e.target.value)} style={{ maxWidth: 170 }} />
-                </div>
-                <button className="btn btn-s" style={{ height: 38 }}
-                  onClick={() => { setExFrom(exParsed.minDate); setExTo(exParsed.maxDate); }}>전체 기간</button>
+                <button className="btn btn-s" style={{ fontSize: 11, padding: '3px 8px' }}
+                  onClick={() => { setExFrom(exParsed.minDate); setExTo(exParsed.maxDate); }}>이 기간으로 설정</button>
               </div>
 
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 13, marginBottom: 10 }}>
@@ -345,7 +388,7 @@ export default function CwOutboundPage({ profile }) {
                 </div>
               )}
 
-              <div className="twrap" style={{ maxHeight: 360, overflow: 'auto', border: '1px solid var(--border2)', borderRadius: 8 }}>
+              <div className="twrap" style={{ maxHeight: 340, overflow: 'auto', border: '1px solid var(--border2)', borderRadius: 8 }}>
                 <table>
                   <thead>
                     <tr>
@@ -380,17 +423,40 @@ export default function CwOutboundPage({ profile }) {
                 </table>
               </div>
 
+              {/* 미등록(미매칭) 품목 → 제품마스터 등록 */}
+              {exView.unmatchedList.length > 0 && (
+                <div style={{ marginTop: 12, border: '1px solid var(--border2)', borderRadius: 8, padding: 12, background: '#fff8f6' }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8, color: 'var(--danger)' }}>
+                    미등록 품목 {exView.unmatchedList.length}개 — 제품마스터에 없어 매칭 실패
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text2)', marginBottom: 10 }}>
+                    아래 품목을 등록하면 자동 재매칭됩니다. 상품명은 수정 가능하며, 기초재고 0으로 생성됩니다.
+                  </div>
+                  {exView.unmatchedList.map(it => (
+                    <div key={it.code} style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
+                      <span className="mono" style={{ fontSize: 12, minWidth: 110 }}>{it.code}</span>
+                      <input className="input" style={{ flex: '1 1 200px', fontSize: 12 }}
+                        value={umNames[it.code] ?? it.name}
+                        onChange={e => setUmNames(prev => ({ ...prev, [it.code]: e.target.value }))}
+                        placeholder="상품명" />
+                      <span style={{ fontSize: 11, color: 'var(--text3)', whiteSpace: 'nowrap' }}>{it.count}건 · {num(it.qty)}</span>
+                      <button className="btn btn-s" style={{ fontSize: 11 }} disabled={exBusy}
+                        onClick={() => registerProducts([it])}>등록</button>
+                    </div>
+                  ))}
+                  <button className="btn btn-s" style={{ marginTop: 4 }} disabled={exBusy}
+                    onClick={() => registerProducts(exView.unmatchedList)}>
+                    미등록 {exView.unmatchedList.length}개 모두 등록
+                  </button>
+                </div>
+              )}
+
               <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                <button className="btn btn-s" style={{ flex: 1, justifyContent: 'center' }} onClick={() => { setExParsed(null); setExFrom(''); setExTo(''); }} disabled={exBusy}>취소</button>
+                <button className="btn btn-s" style={{ flex: 1, justifyContent: 'center' }} onClick={() => { setExParsed(null); setUmNames({}); }} disabled={exBusy}>취소</button>
                 <button className="btn btn-p" style={{ flex: 2, justifyContent: 'center' }} onClick={commitExcel} disabled={exBusy || exView.matchedCount === 0}>
                   {exBusy ? '등록 중…' : `📤 ${exTo || '종료일'}자로 매칭 ${num(exView.matchedCount)}건 출고 등록`}
                 </button>
               </div>
-              {exView.unmatchedCount > 0 && (
-                <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 8 }}>
-                  미매칭 {exView.unmatchedCount}건(빨간 행)은 창원 제품마스터에 해당 코드가 없어 제외됩니다. 필요하면 제품현황에서 먼저 등록 후 다시 업로드하세요.
-                </div>
-              )}
             </div>
           )}
         </div>
