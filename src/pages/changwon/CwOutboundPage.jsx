@@ -186,10 +186,11 @@ export default function CwOutboundPage({ profile }) {
   // ── 엑셀 등록 커밋 ──
   const commitExcel = async () => {
     if (!exParsed || !exView || exBusy) return;
+    if (!exTo) { toast('종료일(등록일자)을 선택하세요', 'err'); return; }
     const toInsert = exView.rows.filter(r => r.matched);
     if (!toInsert.length) { toast('기간 내 매칭된 행이 없습니다', 'err'); return; }
     if (!window.confirm(
-      `${exFrom} ~ ${exTo} 기간의 매칭 ${toInsert.length}건을 출고로 등록합니다(각 행의 일자 적용).` +
+      `${exFrom} ~ ${exTo} 기간의 매칭 ${toInsert.length}건을 모두 ${exTo}자 출고로 등록합니다.` +
       (exView.newStores.length ? `\n신규 매장 ${exView.newStores.length}곳이 생성됩니다.` : '') +
       (exView.unmatchedCount ? `\n미매칭 ${exView.unmatchedCount}건은 제외됩니다.` : '') +
       `\n\n※ 같은 데이터를 두 번 올리면 중복 등록되니 주의하세요.\n계속하시겠습니까?`
@@ -215,7 +216,7 @@ export default function CwOutboundPage({ profile }) {
         inserts.push({
           product_id: r.product.id, store_id: sid,
           qty: r.qty, bonus: 0, disposal: 0,
-          memo: null, entry_date: r.date, created_by: profile?.id || null,
+          memo: null, entry_date: exTo, created_by: profile?.id || null,
         });
       }
 
@@ -296,8 +297,8 @@ export default function CwOutboundPage({ profile }) {
           <div style={{ fontSize: 12, color: 'var(--text2)', marginBottom: 14, lineHeight: 1.6 }}>
             납품 집계 엑셀의 <b>'집계데이터'</b> 시트를 그대로 업로드합니다. <b>상품코드</b>로 제품을 매칭하고,
             엑셀의 <b>사업장명</b>은 매장으로 자동 등록(없으면 생성)되며, <b>매입수량</b>이 출고 수량으로 들어갑니다
-            (음수는 반품으로 재고 복원). 날짜는 <b>각 행의 일자</b>가 그대로 적용되고, 아래 <b>기간</b>으로 등록 범위를 좁힐 수 있습니다
-            (여러 날짜를 한 파일로 몰아서 등록 가능).
+            (음수는 반품으로 재고 복원). 아래 <b>기간</b>으로 등록할 행을 고르고(각 행의 일자 기준), 선택한 출고는 모두
+            <b>종료일자</b>로 등록됩니다 (여러 날짜를 한 파일로 몰아서 등록 가능).
           </div>
 
           <input ref={exFileRef} type="file" accept=".xls,.xlsx" style={{ display: 'none' }} onChange={handleExcelFile} />
@@ -317,7 +318,7 @@ export default function CwOutboundPage({ profile }) {
                     onChange={e => setExFrom(e.target.value)} style={{ maxWidth: 170 }} />
                 </div>
                 <div className="form-group" style={{ margin: 0 }}>
-                  <label>종료일</label>
+                  <label>종료일 (= 등록일자)</label>
                   <input className="input" type="date" value={exTo} min={exParsed.minDate} max={exParsed.maxDate}
                     onChange={e => setExTo(e.target.value)} style={{ maxWidth: 170 }} />
                 </div>
@@ -335,6 +336,7 @@ export default function CwOutboundPage({ profile }) {
                 {exView.newStores.length > 0 &&
                   <span className="badge badge-store">신규매장 {exView.newStores.length}곳</span>}
                 <span className="badge">합계수량 {num(exView.totalQty)}</span>
+                {exTo && <span className="badge" style={{ background: '#eef4ff', color: '#1d4ed8' }}>등록일자 {exTo}</span>}
               </div>
 
               {exView.newStores.length > 0 && (
@@ -381,7 +383,7 @@ export default function CwOutboundPage({ profile }) {
               <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
                 <button className="btn btn-s" style={{ flex: 1, justifyContent: 'center' }} onClick={() => { setExParsed(null); setExFrom(''); setExTo(''); }} disabled={exBusy}>취소</button>
                 <button className="btn btn-p" style={{ flex: 2, justifyContent: 'center' }} onClick={commitExcel} disabled={exBusy || exView.matchedCount === 0}>
-                  {exBusy ? '등록 중…' : `📤 기간 매칭 ${num(exView.matchedCount)}건 출고 등록`}
+                  {exBusy ? '등록 중…' : `📤 ${exTo || '종료일'}자로 매칭 ${num(exView.matchedCount)}건 출고 등록`}
                 </button>
               </div>
               {exView.unmatchedCount > 0 && (
