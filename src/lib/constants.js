@@ -118,6 +118,7 @@ export const CHANGWON_MENUS = [
   { key: 'cw_inbound',  icon: '📥', label: '입고입력' },
   { key: 'cw_outbound', icon: '📤', label: '출고입력' },
   { key: 'cw_stock',    icon: '📦', label: '재고현황' },
+  { key: 'cw_order',    icon: '🧾', label: '발주요청' },
 ];
 // 입고 구분 (수불장 기준)
 export const CHANGWON_INBOUND_TYPES = ['물류센터입고', '구매입고', '매장반품입고', '매장반품교환'];
