@@ -8,6 +8,7 @@ const todayStr = () => {
 };
 const fmtDate = (s) => (s ? String(s).slice(0, 10).replace(/-/g, '.').slice(5) : '');
 const norm = (v) => String(v ?? '').trim();
+const base = (v) => norm(v).split('_')[0];
 
 const STORE_NAME = '창원지점';
 
@@ -26,6 +27,9 @@ const statusBadge = (s) => {
 };
 
 export default function CwOrderPage({ profile }) {
+  const [tab, setTab] = useState('order');  // 'order' | 'receive'
+
+  // ───────── 발주요청 탭 상태 ─────────
   const [date, setDate]         = useState(todayStr());
   const [products, setProducts] = useState([]);
   const [loading, setLoading]   = useState(true);
@@ -38,6 +42,14 @@ export default function CwOrderPage({ profile }) {
   const [recent, setRecent]     = useState([]);
   const barcodeRef = useRef(null);
 
+  // ───────── 입고확인 탭 상태 ─────────
+  const [shipped, setShipped]       = useState([]);   // 발송완료(shipped) 발주건
+  const [cwProducts, setCwProducts] = useState([]);   // 창원 제품현황(cw_products)
+  const [recvLoading, setRecvLoading] = useState(false);
+  const [receiving, setReceiving]   = useState(false);
+  const [scanCode, setScanCode]     = useState('');
+  const scanRef = useRef(null);
+
   // 본사 상품마스터(판매중) + 바코드 맵
   const codeMap = useMemo(() => {
     const m = new Map();
@@ -47,6 +59,26 @@ export default function CwOrderPage({ profile }) {
     }
     return m;
   }, [products]);
+
+  // 창원 제품현황 매칭맵 (erp_code / out_code + 접미사(_N) 제거 base)
+  const cwMap = useMemo(() => {
+    const m = new Map();
+    const put = (k, p) => { const kk = norm(k); if (kk && !m.has(kk)) m.set(kk, p); };
+    for (const p of cwProducts) {
+      put(p.erp_code, p); put(p.out_code, p);
+      put(base(p.erp_code), p); put(base(p.out_code), p);
+    }
+    return m;
+  }, [cwProducts]);
+  const matchCw = useCallback((...codes) => {
+    for (const c of codes) {
+      const cc = norm(c);
+      if (!cc) continue;
+      const hit = cwMap.get(cc) || cwMap.get(base(cc));
+      if (hit) return hit;
+    }
+    return null;
+  }, [cwMap]);
 
   const loadProducts = useCallback(async () => {
     const prods = [];
@@ -72,11 +104,27 @@ export default function CwOrderPage({ profile }) {
     setRecent(data || []);
   }, []);
 
+  const loadReceive = useCallback(async () => {
+    setRecvLoading(true);
+    const [{ data: ship }, { data: cwp }] = await Promise.all([
+      supabase.from('order_requests')
+        .select('id, quantity, status, request_date, shipped_at, batch_id, product:products(name, code, erp_code)')
+        .eq('store_name', STORE_NAME).eq('status', 'shipped')
+        .order('shipped_at', { ascending: false }),
+      supabase.from('cw_products').select('id, erp_code, out_code, product_name, active').eq('active', true),
+    ]);
+    setShipped(ship || []);
+    setCwProducts(cwp || []);
+    setRecvLoading(false);
+  }, []);
+
   useEffect(() => {
     (async () => { setLoading(true); await Promise.all([loadProducts(), loadRecent()]); setLoading(false); })();
   }, [loadProducts, loadRecent]);
 
-  // 품목 추가(있으면 수량 가산)
+  useEffect(() => { if (tab === 'receive') loadReceive(); }, [tab, loadReceive]);
+
+  // ───────── 발주요청: 품목 추가/수정 ─────────
   const addItem = (product, addQty = 1) => {
     if (!product) return;
     setItems(prev => {
@@ -90,7 +138,6 @@ export default function CwOrderPage({ profile }) {
   const setQty    = (id, v) => setItems(prev => prev.map(r => String(r.product.id) === String(id) ? { ...r, qty: v } : r));
   const removeItem = (id)   => setItems(prev => prev.filter(r => String(r.product.id) !== String(id)));
 
-  // 바코드 입력 → Enter
   const onBarcodeEnter = (e) => {
     if (e.key !== 'Enter') return;
     e.preventDefault();
@@ -103,7 +150,6 @@ export default function CwOrderPage({ profile }) {
     barcodeRef.current?.focus();
   };
 
-  // 검색 결과
   const matches = useMemo(() => {
     const toks = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (!toks.length) return [];
@@ -151,7 +197,6 @@ export default function CwOrderPage({ profile }) {
     loadRecent();
   };
 
-  // 요청대기(pending) 건 취소
   const cancelRecent = async (r) => {
     if (!window.confirm('이 발주요청을 취소(삭제)하시겠습니까?')) return;
     const { error } = await supabase.from('order_requests').delete().eq('id', r.id).eq('status', 'pending');
@@ -160,10 +205,77 @@ export default function CwOrderPage({ profile }) {
     loadRecent();
   };
 
+  // ───────── 입고확인: 수령 처리 → received + cw_inbound ─────────
+  const doReceive = async (r) => {
+    if (receiving) return;
+    const cw = matchCw(r.product?.code, r.product?.erp_code);
+    const pname = r.product?.name || r.product?.code || r.product?.erp_code || '(상품)';
+    if (!cw) {
+      if (!window.confirm(
+        `'${pname}' 은(는) 창원 제품현황(재고)에 매칭되는 제품이 없습니다.\n\n` +
+        `입고확인(발송완료 → 입고완료)만 처리하고, 재고에는 반영하지 않습니다.\n` +
+        `(재고가 필요하면 '제품현황'에 먼저 등록 후 '입고입력'에서 수동 처리)\n\n계속할까요?`)) return;
+    }
+    setReceiving(true);
+    // 1) received 전환 (멱등: shipped일 때만)
+    const { data: upd, error: e1 } = await supabase.from('order_requests')
+      .update({ status: 'received', received_at: new Date().toISOString(), received_by: profile?.id || null })
+      .eq('id', r.id).eq('status', 'shipped').select('id');
+    if (e1) { toast('입고확인 실패: ' + e1.message, 'err'); setReceiving(false); return; }
+    if (!upd || upd.length === 0) { toast('이미 처리되었거나 발송완료 상태가 아닙니다', 'err'); setReceiving(false); loadReceive(); return; }
+    // 2) 재고 반영 (매칭된 경우만 cw_inbound insert)
+    if (cw) {
+      const { error: e2 } = await supabase.from('cw_inbound').insert({
+        product_id: Number(cw.id), qty: Number(r.quantity), inbound_type: '물류센터입고',
+        memo: `발주입고(${pname})`.slice(0, 100), entry_date: todayStr(), created_by: profile?.id || null,
+      });
+      if (e2) { toast('입고확인됨 · 재고반영 실패: ' + e2.message + ' — 입고입력에서 수동추가하세요', 'err'); setReceiving(false); loadReceive(); return; }
+      toast(`입고확인 완료 · 창원재고 +${Number(r.quantity).toLocaleString()}`, 'ok');
+    } else {
+      toast('입고확인 완료 (재고 미반영)', 'ok');
+    }
+    setReceiving(false);
+    loadReceive();
+    loadRecent();
+  };
+
+  const onReceiveScan = (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const code = norm(scanCode);
+    if (!code) return;
+    const b = base(code);
+    const r = shipped.find(x => {
+      const pc = norm(x.product?.code), pe = norm(x.product?.erp_code);
+      return pc === code || pe === code || base(pc) === b || base(pe) === b;
+    });
+    if (!r) { toast(`발송완료 목록에서 바코드 [${code}] 건을 찾을 수 없습니다`, 'err'); setScanCode(''); return; }
+    setScanCode('');
+    scanRef.current?.focus();
+    doReceive(r);
+  };
+
   const num = (n) => (n || 0).toLocaleString();
+
+  const tabBtn = (key, label) => (
+    <button type="button" onClick={() => setTab(key)}
+      style={{ flex: 1, height: 42, border: 'none', borderBottom: tab === key ? '2.5px solid var(--primary, #1565C0)' : '2.5px solid transparent',
+        background: 'transparent', fontWeight: 700, fontSize: 14, cursor: 'pointer',
+        color: tab === key ? 'var(--primary, #1565C0)' : 'var(--text3)' }}>{label}</button>
+  );
 
   return (
     <div>
+      {/* 탭 */}
+      <div className="card" style={{ padding: 0, marginBottom: 14 }}>
+        <div style={{ display: 'flex', borderBottom: '1px solid var(--border2)' }}>
+          {tabBtn('order', '📦 발주요청')}
+          {tabBtn('receive', `📥 입고확인${shipped.length ? ` (${shipped.length})` : ''}`)}
+        </div>
+      </div>
+
+      {tab === 'order' && (
+      <>
       <div className="card">
         <div className="card-label">발주 요청</div>
 
@@ -182,7 +294,7 @@ export default function CwOrderPage({ profile }) {
         <div className="form-group" style={{ position: 'relative' }}>
           <label>상품 검색으로 추가</label>
           <input className="input" value={search} autoCapitalize="none"
-            placeholder="상품명·코드 입력"
+            placeholder="상품명·코드 입력 (여러 단어 가능)"
             onChange={e => { setSearch(e.target.value); setSearchOpen(true); }}
             onFocus={() => setSearchOpen(true)}
             onBlur={() => setTimeout(() => setSearchOpen(false), 150)} />
@@ -282,6 +394,99 @@ export default function CwOrderPage({ profile }) {
           </table>
         </div>
       </div>
+      </>
+      )}
+
+      {tab === 'receive' && (
+      <>
+      <div className="card">
+        <div className="card-label">입고 확인 (발송완료 → 수령)</div>
+        <div style={{ fontSize: 12.5, color: 'var(--text2)', margin: '2px 0 12px' }}>
+          수령한 제품을 바코드로 스캔하면 해당 발주건이 <b>입고완료</b> 처리되고, 창원 재고에 자동으로 더해집니다.
+        </div>
+        <div className="form-group">
+          <label>바코드 스캔 / 입력 (Enter로 입고확인)</label>
+          <input ref={scanRef} className="input" value={scanCode} autoCapitalize="none"
+            placeholder="수령 제품 바코드를 스캔하거나 입력 후 Enter"
+            onChange={e => setScanCode(e.target.value)} onKeyDown={onReceiveScan} disabled={receiving} />
+        </div>
+
+        <div className="twrap" style={{ border: '1px solid var(--border2)', borderRadius: 8, marginTop: 4 }}>
+          <table>
+            <thead>
+              <tr>
+                <th style={{ width: 66 }}>발주일</th>
+                <th>상품</th>
+                <th style={{ width: 110 }}>코드</th>
+                <th className="r" style={{ width: 56 }}>수량</th>
+                <th style={{ width: 86 }}>재고매칭</th>
+                <th style={{ width: 90 }}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {recvLoading ? (
+                <tr><td colSpan={6} className="empty"><span className="spinner" /></td></tr>
+              ) : shipped.length === 0 ? (
+                <tr><td colSpan={6} className="empty">발송완료(수령 대기) 건이 없습니다</td></tr>
+              ) : shipped.map(r => {
+                const cw = matchCw(r.product?.code, r.product?.erp_code);
+                return (
+                  <tr key={r.id}>
+                    <td className="mono">{fmtDate(r.request_date)}</td>
+                    <td style={{ fontWeight: 600 }}>{r.product?.name || '-'}</td>
+                    <td className="mono" style={{ fontSize: 12 }}>{r.product?.code || r.product?.erp_code || '-'}</td>
+                    <td className="r">{num(r.quantity)}</td>
+                    <td>
+                      {cw
+                        ? <span style={{ fontSize: 11, color: '#2e7d32', fontWeight: 600 }}>✅ 연결</span>
+                        : <span style={{ fontSize: 11, color: '#c62828', fontWeight: 600 }}>⚠️ 없음</span>}
+                    </td>
+                    <td>
+                      <button className="btn btn-p" style={{ padding: '5px 10px', fontSize: 12 }}
+                        onClick={() => doReceive(r)} disabled={receiving}>입고확인</button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div style={{ fontSize: 11.5, color: 'var(--text3)', marginTop: 8 }}>
+          · <b>✅ 연결</b>: 창원 제품현황에 매칭되어 입고확인 시 재고 자동 반영<br/>
+          · <b>⚠️ 없음</b>: 매칭 제품 없음 — 입고확인은 되지만 재고는 수동(입고입력) 처리 필요
+        </div>
+      </div>
+
+      {/* 최근 입고완료 내역 */}
+      <div className="card" style={{ padding: 0 }}>
+        <div className="card-label" style={{ padding: '16px 20px 10px' }}>최근 발주/입고 내역</div>
+        <div className="twrap">
+          <table>
+            <thead>
+              <tr>
+                <th style={{ width: 70 }}>요청일</th>
+                <th>상품</th>
+                <th className="r" style={{ width: 60 }}>수량</th>
+                <th style={{ width: 90 }}>상태</th>
+              </tr>
+            </thead>
+            <tbody>
+              {recent.length === 0 ? (
+                <tr><td colSpan={4} className="empty">내역이 없습니다</td></tr>
+              ) : recent.slice(0, 20).map(r => (
+                <tr key={r.id}>
+                  <td className="mono">{fmtDate(r.request_date || r.created_at)}</td>
+                  <td style={{ fontWeight: 600 }}>{r.product?.name || r.product?.code || '-'}</td>
+                  <td className="r">{num(r.quantity)}</td>
+                  <td>{statusBadge(r.status)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      </>
+      )}
 
       {/* 발주 확인 팝업 */}
       {confirmOpen && (
