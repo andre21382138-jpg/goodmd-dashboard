@@ -105,10 +105,13 @@ export default function CwOrderPage({ profile }) {
 
   // 검색 결과
   const matches = useMemo(() => {
-    const t = search.trim().toLowerCase();
-    if (!t) return [];
+    const toks = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!toks.length) return [];
     return products
-      .filter(p => `${p.name || ''} ${p.code || ''} ${p.erp_code || ''}`.toLowerCase().includes(t))
+      .filter(p => {
+        const hay = `${p.name || ''} ${p.code || ''} ${p.erp_code || ''}`.toLowerCase();
+        return toks.every(t => hay.includes(t));
+      })
       .slice(0, 20);
   }, [products, search]);
 
