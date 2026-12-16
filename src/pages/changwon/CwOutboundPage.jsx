@@ -129,6 +129,7 @@ export default function CwOutboundPage({ profile }) {
       const cCode  = col('상품코드');
       const cName  = col('상품명', '품명');
       const cQty   = col('매입수량', '수량', '출고수량');
+      const cAmount = col('매입금액', '금액', '공급가', '공급가액');
       if (cCode === -1 || cQty === -1) { toast('상품코드 또는 매입수량 컬럼을 찾지 못했습니다', 'err'); setExBusy(false); return; }
       if (cDate === -1) { toast('일자 컬럼을 찾지 못했습니다', 'err'); setExBusy(false); return; }
 
@@ -141,22 +142,24 @@ export default function CwOutboundPage({ profile }) {
         const code  = normCode(r[cCode]);
         const name  = cName !== -1 ? String(r[cName] ?? '').trim() : '';
         const q     = Number(r[cQty]);
+        const amt   = cAmount !== -1 ? (Number(r[cAmount]) || 0) : 0;
         if (!dt || !code || !store) continue;
         if (!Number.isFinite(q) || q === 0) continue;
-        raw.push({ date: dt, store, code, name, qty: q });
+        raw.push({ date: dt, store, code, name, qty: q, amount: amt });
       }
       if (!raw.length) { toast('등록 가능한 데이터 행이 없습니다', 'err'); setExBusy(false); return; }
 
       const findP = await buildMatcher();
 
       // 기존 매장
-      const { data: st } = await supabase.from('cw_stores').select('id, name, sort_no');
+      const { data: st } = await supabase.from('cw_stores').select('id, name, sort_no, erp_warehouse');
       const existingStores = new Set((st || []).map(s => String(s.name).trim()));
       const maxSort = Math.max(0, ...(st || []).map(s => s.sort_no || 0));
+      const storeErp = new Map((st || []).map(s => [String(s.name).trim(), s.erp_warehouse || '']));
 
       const rows = raw.map(r => {
         const p = findP(r.code);
-        return { ...r, product: p, matched: !!p };
+        return { ...r, product: p, matched: !!p, erp: storeErp.get(r.store) || '' };
       });
       const dates = rows.map(r => r.date).sort();
       setExParsed({ rows, existingStores, maxSort, sheetName, minDate: dates[0], maxDate: dates[dates.length - 1] });
@@ -216,6 +219,7 @@ export default function CwOutboundPage({ profile }) {
       matchedCount: matched.length,
       unmatchedCount: rows.length - matched.length,
       totalQty: rows.reduce((a, r) => a + r.qty, 0),
+      totalAmount: rows.reduce((a, r) => a + (r.amount || 0), 0),
       newStores,
       unmatchedList: [...um.values()],
     };
@@ -356,6 +360,7 @@ export default function CwOutboundPage({ profile }) {
                 {exView.newStores.length > 0 &&
                   <span className="badge badge-store">신규매장 {exView.newStores.length}곳</span>}
                 <span className="badge">합계수량 {num(exView.totalQty)}</span>
+                <span className="badge">합계금액 {num(exView.totalAmount)}</span>
               </div>
 
               {exView.newStores.length > 0 && (
@@ -368,26 +373,30 @@ export default function CwOutboundPage({ profile }) {
                 <table>
                   <thead>
                     <tr>
-                      <th style={{ width: 70 }}>일자</th>
-                      <th style={{ width: 120 }}>매장(사업장)</th>
-                      <th style={{ width: 110 }}>상품코드</th>
+                      <th style={{ width: 64 }}>일자</th>
+                      <th style={{ width: 110 }}>매장(사업장)</th>
+                      <th style={{ width: 94 }}>ERP출고창고</th>
+                      <th style={{ width: 100 }}>상품코드</th>
                       <th>매칭 제품</th>
-                      <th className="r" style={{ width: 56 }}>수량</th>
-                      <th style={{ width: 64 }}>상태</th>
+                      <th className="r" style={{ width: 50 }}>수량</th>
+                      <th className="r" style={{ width: 78 }}>매입금액</th>
+                      <th style={{ width: 58 }}>상태</th>
                     </tr>
                   </thead>
                   <tbody>
                     {exView.rows.length === 0 ? (
-                      <tr><td colSpan={6} className="empty">데이터가 없습니다</td></tr>
+                      <tr><td colSpan={8} className="empty">데이터가 없습니다</td></tr>
                     ) : exView.rows.map((r, i) => (
                       <tr key={i} style={!r.matched ? { background: '#fdecea' } : undefined}>
                         <td className="mono" style={{ fontSize: 12 }}>{fmtDate(r.date)}</td>
                         <td style={{ fontSize: 12 }}>{r.store}</td>
+                        <td style={{ fontSize: 12, color: r.erp ? 'var(--text2)' : 'var(--text3)' }}>{r.erp || '-'}</td>
                         <td className="mono" style={{ fontSize: 12 }}>{r.code}</td>
                         <td style={{ fontSize: 12, fontWeight: 600 }}>
                           {r.matched ? r.product.product_name : <span style={{ color: 'var(--text3)' }}>{r.name || '-'}</span>}
                         </td>
                         <td className="r" style={{ color: r.qty < 0 ? 'var(--danger)' : 'var(--text)' }}>{num(r.qty)}</td>
+                        <td className="r" style={{ fontSize: 12 }}>{num(r.amount)}</td>
                         <td>
                           {r.matched
                             ? <span style={{ color: '#2e7d32', fontSize: 12 }}>매칭</span>

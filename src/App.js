@@ -67,6 +67,7 @@ import CwInboundPage from './pages/changwon/CwInboundPage';
 import CwOutboundPage from './pages/changwon/CwOutboundPage';
 import CwStockPage from './pages/changwon/CwStockPage';
 import CwOrderPage from './pages/changwon/CwOrderPage';
+import CwVendorPage from './pages/changwon/CwVendorPage';
 
 // ════════════════════════════════════════════════════════
 // GLOBAL CSS
@@ -869,7 +870,7 @@ export default function App() {
 
   // 창원지점 계정 — 재고 수불장 4개 메뉴만 접근 가능
   const CHANGWON_ALLOWED_PAGES = useMemo(() => new Set([
-    'cw_home', 'cw_products', 'cw_inbound', 'cw_outbound', 'cw_stock', 'cw_order', 'help',
+    'cw_home', 'cw_products', 'cw_inbound', 'cw_outbound', 'cw_stock', 'cw_order', 'cw_vendors', 'help',
   ]), []);
   useEffect(() => {
     if (profile?.role === 'changwon' && !CHANGWON_ALLOWED_PAGES.has(page)) {
@@ -1031,6 +1032,7 @@ export default function App() {
     cw_outbound:    '출고입력',
     cw_stock:       '재고현황',
     cw_order:       '발주요청',
+    cw_vendors:     '거래처관리',
   };
 
   if (authLoading) {
@@ -1166,6 +1168,7 @@ export default function App() {
             {page === 'cw_outbound'    && (isChangwon || isAdmin || isHQ) && <CwOutboundPage profile={profile}/>}
             {page === 'cw_stock'       && (isChangwon || isAdmin || isHQ) && <CwStockPage/>}
             {page === 'cw_order'       && (isChangwon || isAdmin || isHQ) && <CwOrderPage profile={profile}/>}
+            {page === 'cw_vendors'     && (isChangwon || isAdmin || isHQ) && <CwVendorPage profile={profile}/>}
           </div>
         </div>
       </div>
