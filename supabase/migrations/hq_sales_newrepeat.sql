@@ -3,6 +3,10 @@
 --            그 외 회원 구매는 재구매, 회원 연결이 없는 판매는 비회원.
 -- 반환: 조회기간 내 매출(구매이력 제외)을 매장/지점/일자/결제/구분별로 집계.
 --       매장/특판/강좌/테스트매장 분리는 프런트에서 기존 로직대로 처리한다.
+--
+-- 성능: 과거엔 sales 전체에 윈도우(row_number)를 돌려 느렸음.
+--       → 조회기간 구매회원만 대상으로 각자의 최초 구매를 인덱스(distinct on)로 찾도록 개선.
+--       정렬 고정(order by)으로 range 페이지네이션 안정성 확보.
 create or replace function public.hq_sales_newrepeat(p_from text, p_to text)
 returns table (
   store_name  text,
@@ -16,62 +20,43 @@ returns table (
 language sql
 stable
 as $$
-  with ranked as (
+  with period as (
+    -- 조회기간 매출(구매이력 제외)
     select
-      s.id,
-      s.customer_id,
-      s.sold_at,
-      s.store_name,
-      s.branch_name,
-      s.payment,
-      (coalesce(s.price, 0) * coalesce(s.quantity, 0))::numeric as line_amt,
-      case
-        when s.customer_id is null then 0
-        -- 회원별 전체 이력(구매이력 포함) 상 최초 거래 = 신규
-        else row_number() over (
-          partition by s.customer_id
-          order by s.sold_at asc, s.id asc
-        )
-      end as rn
+      s.id, s.customer_id, s.store_name, s.branch_name, s.payment,
+      (s.sold_at::date)::text as d,
+      (coalesce(s.price, 0) * coalesce(s.quantity, 0))::numeric as line_amt
     from public.sales s
+    where s.sold_at::date >= p_from::date
+      and s.sold_at::date <= p_to::date
+      and s.payment is distinct from '구매이력'
+  ),
+  cust as (
+    select distinct customer_id from period where customer_id is not null
+  ),
+  firsts as (
+    -- 기간 내 구매회원들의 "생애 최초 구매"(전체 이력·구매이력 포함) 1건만
+    select distinct on (f.customer_id) f.customer_id, f.id as first_id
+    from public.sales f
+    join cust c on c.customer_id = f.customer_id
+    order by f.customer_id, f.sold_at asc, f.id asc
   )
   select
-    r.store_name,
-    r.branch_name,
-    (r.sold_at::date)::text as sold_at,
-    r.payment,
+    p.store_name,
+    p.branch_name,
+    p.d as sold_at,
+    p.payment,
     case
-      when r.customer_id is null then 'guest'
-      when r.rn = 1 then 'new'
+      when p.customer_id is null then 'guest'
+      when p.id = fr.first_id then 'new'
       else 'repeat'
     end as klass,
     count(*)::bigint as cnt,
-    sum(r.line_amt) as amt
-  from ranked r
-  where r.sold_at::date >= p_from::date
-    and r.sold_at::date <= p_to::date
-    and r.payment is distinct from '구매이력'
-  group by
-    r.store_name,
-    r.branch_name,
-    (r.sold_at::date)::text,
-    r.payment,
-    case
-      when r.customer_id is null then 'guest'
-      when r.rn = 1 then 'new'
-      else 'repeat'
-    end
-  -- 페이지네이션(range) 안정성을 위해 정렬 고정
-  order by
-    r.store_name,
-    r.branch_name,
-    (r.sold_at::date)::text,
-    r.payment,
-    case
-      when r.customer_id is null then 'guest'
-      when r.rn = 1 then 'new'
-      else 'repeat'
-    end
+    sum(p.line_amt) as amt
+  from period p
+  left join firsts fr on fr.customer_id = p.customer_id
+  group by 1, 2, 3, 4, 5
+  order by 1, 2, 3, 4, 5
 $$;
 
 -- 호출 권한 (PostgREST 경유)
