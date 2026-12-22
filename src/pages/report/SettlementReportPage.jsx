@@ -1309,7 +1309,7 @@ function ProductAnalysisReport() {
           <div className="card" style={{ padding: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '16px 20px 10px' }}>
               <div className="card-label" style={{ padding: 0 }}>🔁 재구매율 순위</div>
-              <span style={{ fontSize: 11, color: 'var(--text3)' }}>재구매건수 ÷ 회원건수 · {applied.curYm}</span>
+              <span style={{ fontSize: 11, color: 'var(--text3)' }}>그 상품을 다시 산 회원 비율 · {applied.curYm}</span>
               <label style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text3)', display: 'flex', alignItems: 'center', gap: 6 }}>
                 최소 회원건수
                 <select className="fsel" value={minMember} onChange={e => setMinMember(Number(e.target.value))} style={{ height: 30, width: 72 }}>
@@ -1399,7 +1399,7 @@ function ProductAnalysisReport() {
 
           <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text3)', lineHeight: 1.7 }}>
             · 매출액 = 단가 × 수량(반품 음수 반영, 증정·시식 0). 수량 = 판매수량(증정·시식 제외, 반품 음수).<br />
-            · 재구매율 = 재구매건수 ÷ 회원건수(신규+재구매), 생애 최초 구매 1건만 신규로 판정. 최소 회원건수 미만 상품은 제외.<br />
+            · 재구매 = 같은 회원이 그 상품을 과거에도 사본 뒤 다시 산 것. 재구매율 = 재구매 ÷ 회원구매건수. 비회원·최소 회원건수 미만 상품은 제외.<br />
             · 급증·급감은 전월대비 매출액 증감 기준 상위 {TOP_SD}개. 집계 범위는 매출조회 '매장매출'과 동일(특판·강좌·테스트매장 제외).
           </div>
         </>
