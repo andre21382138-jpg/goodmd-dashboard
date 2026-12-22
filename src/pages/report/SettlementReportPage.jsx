@@ -748,8 +748,8 @@ function BuyerAnalysisReport() {
               </div>
               {/* 비회원매출 */}
               <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '12px 14px', background: '#fafafa', display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: CLR.gu, marginBottom: 6 }}>👤 비회원매출</div>
-                <div style={{ fontSize: 20, fontWeight: 700, fontFamily: 'var(--mono)', color: CLR.gu }}>{won(totals.gu)}원</div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text)', marginBottom: 6 }}>👤 비회원매출</div>
+                <div style={{ fontSize: 20, fontWeight: 700, fontFamily: 'var(--mono)', color: 'var(--text)' }}>{won(totals.gu)}원</div>
                 <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 2, fontFamily: 'var(--mono)' }}>전체 {pctStr(totals.gu, totals.total)}</div>
               </div>
             </div>
