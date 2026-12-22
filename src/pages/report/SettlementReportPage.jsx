@@ -35,8 +35,9 @@ export default function SettlementReportPage() {
         <button className={tab === 'weekly' ? 'btn btn-p' : 'btn-ghost'} onClick={() => setTab('weekly')}>주간</button>
         <button className={tab === 'monthly' ? 'btn btn-p' : 'btn-ghost'} onClick={() => setTab('monthly')}>월간</button>
         <button className={tab === 'buyers' ? 'btn btn-p' : 'btn-ghost'} onClick={() => setTab('buyers')}>구매자분석</button>
+        <button className={tab === 'products' ? 'btn btn-p' : 'btn-ghost'} onClick={() => setTab('products')}>상품분석</button>
       </div>
-      {tab === 'weekly' ? <WeeklyReport /> : tab === 'monthly' ? <MonthlyReport /> : <BuyerAnalysisReport />}
+      {tab === 'weekly' ? <WeeklyReport /> : tab === 'monthly' ? <MonthlyReport /> : tab === 'buyers' ? <BuyerAnalysisReport /> : <ProductAnalysisReport />}
     </div>
   );
 }
@@ -1051,6 +1052,357 @@ function BuyerAnalysisReport() {
             · 신규 = 각 회원의 생애 최초 구매 1건(전체 이력·과거 구매이력 포함 판정), 그 외 회원 구매는 재구매.<br />
             · 비회원 = 회원 연결 없는 판매. 매출 = 단가 × 수량, 구매이력 제외.<br />
             · 집계 범위는 매출조회의 '매장매출'과 동일 (특판·강좌·테스트매장 제외).
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════
+// 상품분석 — 기간(월) 내 상품별 판매순위·재구매율·급증급감
+//   · 판매집계: hq_product_sales_monthly (매장×월×상품 수량/매출, 선택월+전월)
+//   · 재구매율: hq_product_repurchase (상품×구분 건수, 선택월)
+//   · 범위: 매출조회 '매장매출'과 동일 (특판·강좌·테스트매장 제외, 그린푸드 포함)
+// ════════════════════════════════════════════════════════════════
+function ProductAnalysisReport() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const curYm = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+
+  const [ym, setYm]         = useState(curYm);
+  const [prodRows, setProdRows] = useState([]); // 매장×월×상품 (선택월+전월)
+  const [repRows, setRepRows]   = useState([]); // 매장×상품×구분 (선택월)
+  const [loading, setLoading]   = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [applied, setApplied]   = useState({ curYm: '', prevYm: '', from: '', to: '' });
+  const [rankBy, setRankBy]     = useState('amt'); // 'amt' | 'qty' — 판매순위 정렬 기준
+  const [storeKey, setStoreKey] = useState('');    // 매장별 순위 대상
+  const [minMember, setMinMember] = useState(10);  // 재구매율 순위 최소 회원건수
+  const TOP = 30, TOP_SD = 10;
+
+  // 좁은 셀 축약(만/억)
+  const wonShort = (v) => {
+    const a = Math.abs(v);
+    if (a >= 100000000) return `${(v / 100000000).toFixed(a >= 1000000000 ? 0 : 1)}억`;
+    if (a >= 10000) return `${Math.round(v / 10000).toLocaleString()}만`;
+    return v.toLocaleString();
+  };
+
+  const pageRpc = async (fn, args, storeFilter) => {
+    const PAGE = 1000;
+    let all = [], start = 0;
+    while (true) {
+      const { data, error } = await supabase.rpc(fn, args).range(start, start + PAGE - 1);
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+      all.push(...data);
+      if (data.length < PAGE) break;
+      start += PAGE;
+    }
+    return all.filter(r => !isTestStore(r.store_name) && !isSpecialSalesStore(r.store_name) && (!storeFilter || storeFilter(r)));
+  };
+
+  const runSearch = useCallback(async (targetYm) => {
+    const useYm = targetYm || ym;
+    const [y, m] = useYm.split('-').map(Number);
+    setLoading(true);
+    try {
+      const curFrom = `${y}-${pad(m)}-01`;
+      const curTo   = `${y}-${pad(m)}-${pad(new Date(y, m, 0).getDate())}`;
+      const pd = new Date(y, m - 2, 1); // 전월 1일
+      const prevFrom = `${pd.getFullYear()}-${pad(pd.getMonth() + 1)}-01`;
+      const curYmStr = `${y}-${pad(m)}`;
+      const prevYmStr = `${pd.getFullYear()}-${pad(pd.getMonth() + 1)}`;
+      const [pRows, rRows] = await Promise.all([
+        pageRpc('hq_product_sales_monthly', { p_from: prevFrom, p_to: curTo }),
+        pageRpc('hq_product_repurchase', { p_from: curFrom, p_to: curTo }),
+      ]);
+      setProdRows(pRows);
+      setRepRows(rRows);
+      setApplied({ curYm: curYmStr, prevYm: prevYmStr, from: curFrom, to: curTo });
+      setSearched(true);
+    } catch (err) {
+      toast('조회 실패: ' + (err.message || err), 'err');
+    }
+    setLoading(false);
+  }, [ym]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const shiftMonth = (delta) => {
+    const [y, m] = ym.split('-').map(Number);
+    const d = new Date(y, m - 1 + delta, 1);
+    const nm = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+    if (nm > curYm) return;
+    setYm(nm);
+  };
+
+  // 상품별 집계(선택월 cur / 전월 prev) — prodRows 전체(두 달)
+  const prodAgg = useMemo(() => {
+    const m = new Map();
+    for (const r of prodRows) {
+      const key = String(r.product_id);
+      const g = m.get(key) || { key, name: r.product_name || '(상품명 없음)', curQty: 0, curAmt: 0, prevQty: 0, prevAmt: 0 };
+      const qty = Number(r.qty) || 0, amt = Math.round(Number(r.amt) || 0);
+      if (r.ym === applied.curYm)      { g.curQty += qty; g.curAmt += amt; }
+      else if (r.ym === applied.prevYm) { g.prevQty += qty; g.prevAmt += amt; }
+      m.set(key, g);
+    }
+    return Array.from(m.values());
+  }, [prodRows, applied]);
+
+  // 매장 옵션
+  const storeOptions = useMemo(() => {
+    const m = new Map();
+    for (const r of prodRows) {
+      const key = `${r.store_name || ''}|${r.branch_name || ''}`;
+      if (!m.has(key)) m.set(key, `${r.store_name || ''} ${r.branch_name || ''}`.trim() || '(미지정)');
+    }
+    return Array.from(m.entries()).sort((a, b) => a[1].localeCompare(b[1], 'ko'));
+  }, [prodRows]);
+  useEffect(() => {
+    if (storeOptions.length && !storeOptions.some(o => o[0] === storeKey)) setStoreKey(storeOptions[0][0]);
+  }, [storeOptions]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 선택 매장 상품별 집계
+  const storeAgg = useMemo(() => {
+    const m = new Map();
+    for (const r of prodRows) {
+      if (`${r.store_name || ''}|${r.branch_name || ''}` !== storeKey) continue;
+      const key = String(r.product_id);
+      const g = m.get(key) || { key, name: r.product_name || '(상품명 없음)', curQty: 0, curAmt: 0, prevQty: 0, prevAmt: 0 };
+      const qty = Number(r.qty) || 0, amt = Math.round(Number(r.amt) || 0);
+      if (r.ym === applied.curYm)       { g.curQty += qty; g.curAmt += amt; }
+      else if (r.ym === applied.prevYm) { g.prevQty += qty; g.prevAmt += amt; }
+      m.set(key, g);
+    }
+    return Array.from(m.values());
+  }, [prodRows, storeKey, applied]);
+
+  // 재구매율(상품별)
+  const repAgg = useMemo(() => {
+    const m = new Map();
+    for (const r of repRows) {
+      const key = String(r.product_id);
+      const g = m.get(key) || { key, name: r.product_name || '(상품명 없음)', nw: 0, rp: 0, gu: 0 };
+      const cnt = Number(r.cnt) || 0;
+      if (r.klass === 'new') g.nw += cnt; else if (r.klass === 'guest') g.gu += cnt; else g.rp += cnt;
+      m.set(key, g);
+    }
+    return Array.from(m.values()).map(g => {
+      const member = g.nw + g.rp;
+      return { ...g, member, total: member + g.gu, rate: member > 0 ? g.rp / member * 100 : 0 };
+    });
+  }, [repRows]);
+
+  const valOf = (g, kind) => (rankBy === 'amt' ? g[kind + 'Amt'] : g[kind + 'Qty']);
+  const rankSort = (arr) => [...arr].filter(g => valOf(g, 'cur') > 0).sort((a, b) => valOf(b, 'cur') - valOf(a, 'cur'));
+  const overallRank = useMemo(() => rankSort(prodAgg).slice(0, TOP), [prodAgg, rankBy]); // eslint-disable-line react-hooks/exhaustive-deps
+  const storeRank   = useMemo(() => rankSort(storeAgg).slice(0, TOP), [storeAgg, rankBy]); // eslint-disable-line react-hooks/exhaustive-deps
+  const repRank = useMemo(() => repAgg.filter(g => g.member >= minMember).sort((a, b) => b.rate - a.rate || b.member - a.member).slice(0, TOP), [repAgg, minMember]);
+
+  // 급증/급감 (매출액 전월대비)
+  const surge = useMemo(() => prodAgg.map(g => ({ ...g, d: g.curAmt - g.prevAmt }))
+    .filter(g => g.d > 0 && g.curAmt > 0).sort((a, b) => b.d - a.d).slice(0, TOP_SD), [prodAgg]);
+  const drop = useMemo(() => prodAgg.map(g => ({ ...g, d: g.curAmt - g.prevAmt }))
+    .filter(g => g.d < 0 && g.prevAmt > 0).sort((a, b) => a.d - b.d).slice(0, TOP_SD), [prodAgg]);
+
+  const DeltaV = ({ cur, prev, money }) => {
+    const d = (cur || 0) - (prev || 0);
+    if (!d) return <span style={{ color: 'var(--text3)' }}>±0</span>;
+    const up = d > 0;
+    return <span style={{ color: up ? '#2e7d32' : '#c62828', fontFamily: 'var(--mono)', whiteSpace: 'nowrap' }}>
+      {up ? '▲' : '▼'}{money ? wonShort(Math.abs(d)) : Math.abs(d).toLocaleString()}
+    </span>;
+  };
+
+  // 공통 판매순위 테이블
+  const RankTable = ({ list }) => (
+    <div className="twrap">
+      <table>
+        <thead>
+          <tr>
+            <th style={{ width: 44 }}>순위</th>
+            <th style={{ textAlign: 'left' }}>상품명</th>
+            <th className="r" style={{ background: rankBy === 'qty' ? 'rgba(21,101,192,0.08)' : undefined }}>수량</th>
+            <th className="r" style={{ width: 70 }}>전월대비</th>
+            <th className="r" style={{ background: rankBy === 'amt' ? 'rgba(21,101,192,0.08)' : undefined }}>매출액</th>
+            <th className="r" style={{ width: 70 }}>전월대비</th>
+          </tr>
+        </thead>
+        <tbody>
+          {list.length === 0 ? (
+            <tr><td colSpan={6} className="empty">판매 데이터가 없습니다</td></tr>
+          ) : list.map((g, i) => (
+            <tr key={g.key}>
+              <td style={{ textAlign: 'center', fontWeight: 700, color: i < 3 ? 'var(--accent)' : 'var(--text3)', fontFamily: 'var(--mono)' }}>{i + 1}</td>
+              <td style={{ fontWeight: 600 }}>{g.name}</td>
+              <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: rankBy === 'qty' ? 700 : 500 }}>{g.curQty.toLocaleString()}</td>
+              <td className="r" style={{ fontSize: 11 }}><DeltaV cur={g.curQty} prev={g.prevQty} /></td>
+              <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: rankBy === 'amt' ? 700 : 500 }}>{won(g.curAmt)}</td>
+              <td className="r" style={{ fontSize: 11 }}><DeltaV cur={g.curAmt} prev={g.prevAmt} money /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  const SortToggle = () => (
+    <div style={{ display: 'flex', gap: 6 }}>
+      {[{ k: 'amt', label: '매출액순' }, { k: 'qty', label: '수량순' }].map(s => (
+        <button key={s.k} type="button" onClick={() => setRankBy(s.k)}
+          style={{ height: 30, padding: '0 12px', borderRadius: 'var(--radius)', fontSize: 12, fontWeight: 700, cursor: 'pointer',
+            border: `2px solid ${rankBy === s.k ? 'var(--accent)' : 'var(--border)'}`, background: rankBy === s.k ? 'var(--accent)' : '#fff', color: rankBy === s.k ? '#fff' : 'var(--text3)' }}>
+          {s.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div>
+      {/* 월 선택 */}
+      <div className="card">
+        <div className="card-label">📅 월 선택</div>
+        <div className="fbar" style={{ flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <button className="btn-ghost" onClick={() => shiftMonth(-1)} disabled={loading}>◀ 이전달</button>
+          <input type="month" className="fsel" value={ym} max={curYm}
+            onChange={e => { if (e.target.value) setYm(e.target.value); }} style={{ maxWidth: 170 }} />
+          <button className="btn-ghost" onClick={() => shiftMonth(1)} disabled={loading || ym >= curYm}>다음달 ▶</button>
+          <button className="btn btn-p" onClick={() => runSearch()} disabled={loading} style={{ minWidth: 90 }}>
+            {loading ? <span className="spinner" /> : '🔍 조회'}
+          </button>
+        </div>
+      </div>
+
+      {!searched ? (
+        <div className="card"><div className="empty" style={{ padding: '32px 0' }}>월을 선택하고 조회하세요</div></div>
+      ) : prodRows.length === 0 ? (
+        <div className="card"><div className="empty" style={{ padding: '32px 0' }}>해당 기간 판매 데이터가 없습니다</div></div>
+      ) : (
+        <>
+          {/* 전체매장 판매순위 */}
+          <div className="card" style={{ padding: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '16px 20px 10px' }}>
+              <div className="card-label" style={{ padding: 0 }}>🏆 전체매장 판매순위</div>
+              <span style={{ fontSize: 11, color: 'var(--text3)', fontFamily: 'var(--mono)' }}>{applied.curYm} · 상위 {TOP}</span>
+              <div style={{ marginLeft: 'auto' }}><SortToggle /></div>
+            </div>
+            <RankTable list={overallRank} />
+          </div>
+
+          {/* 매장별 판매순위 */}
+          <div className="card" style={{ padding: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '16px 20px 10px' }}>
+              <div className="card-label" style={{ padding: 0 }}>🏬 매장별 판매순위</div>
+              <select className="fsel" value={storeKey} onChange={e => setStoreKey(e.target.value)}
+                style={{ height: 32, maxWidth: 240 }} title="매장 선택">
+                {storeOptions.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+              </select>
+              <span style={{ fontSize: 11, color: 'var(--text3)', fontFamily: 'var(--mono)' }}>상위 {TOP}</span>
+              <div style={{ marginLeft: 'auto' }}><SortToggle /></div>
+            </div>
+            <RankTable list={storeRank} />
+          </div>
+
+          {/* 재구매율 순위 */}
+          <div className="card" style={{ padding: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '16px 20px 10px' }}>
+              <div className="card-label" style={{ padding: 0 }}>🔁 재구매율 순위</div>
+              <span style={{ fontSize: 11, color: 'var(--text3)' }}>재구매건수 ÷ 회원건수 · {applied.curYm}</span>
+              <label style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text3)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                최소 회원건수
+                <select className="fsel" value={minMember} onChange={e => setMinMember(Number(e.target.value))} style={{ height: 30, width: 72 }}>
+                  {[5, 10, 20, 30, 50].map(n => <option key={n} value={n}>{n}건</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="twrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: 44 }}>순위</th>
+                    <th style={{ textAlign: 'left' }}>상품명</th>
+                    <th className="r">회원건수</th>
+                    <th className="r" style={{ color: CLR.rp }}>재구매</th>
+                    <th className="r" style={{ color: CLR.nw }}>신규</th>
+                    <th className="r" style={{ width: 150 }}>재구매율</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {repRank.length === 0 ? (
+                    <tr><td colSpan={6} className="empty">최소 회원건수({minMember}건) 이상 상품이 없습니다</td></tr>
+                  ) : repRank.map((g, i) => (
+                    <tr key={g.key}>
+                      <td style={{ textAlign: 'center', fontWeight: 700, color: i < 3 ? 'var(--accent)' : 'var(--text3)', fontFamily: 'var(--mono)' }}>{i + 1}</td>
+                      <td style={{ fontWeight: 600 }}>{g.name}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)' }}>{g.member.toLocaleString()}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>{g.rp.toLocaleString()}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>{g.nw.toLocaleString()}</td>
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <div style={{ flex: 1, height: 10, background: '#eee', borderRadius: 3, overflow: 'hidden' }}>
+                            <div style={{ width: `${g.rate}%`, height: '100%', background: CLR.rp }} />
+                          </div>
+                          <span style={{ fontFamily: 'var(--mono)', fontWeight: 700, color: CLR.rp, minWidth: 48, textAlign: 'right' }}>{g.rate.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 판매 급증 / 급감 */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 12 }}>
+            {[
+              { title: '📈 판매 급증', data: surge, color: '#2e7d32' },
+              { title: '📉 판매 급감', data: drop, color: '#c62828' },
+            ].map(sec => (
+              <div key={sec.title} className="card" style={{ padding: 0 }}>
+                <div className="card-label" style={{ padding: '16px 20px 10px' }}>
+                  {sec.title} <span style={{ fontWeight: 400, fontSize: 11, color: 'var(--text3)' }}>· 전월({applied.prevYm}) 대비 매출액</span>
+                </div>
+                <div className="twrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th style={{ textAlign: 'left' }}>상품명</th>
+                        <th className="r">전월</th>
+                        <th className="r">당월</th>
+                        <th className="r">증감액</th>
+                        <th className="r" style={{ width: 64 }}>증감률</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sec.data.length === 0 ? (
+                        <tr><td colSpan={5} className="empty">해당 상품이 없습니다</td></tr>
+                      ) : sec.data.map(g => {
+                        const rate = g.prevAmt > 0 ? (g.d / g.prevAmt * 100) : null;
+                        return (
+                          <tr key={g.key}>
+                            <td style={{ fontWeight: 600 }}>{g.name}</td>
+                            <td className="r" style={{ fontFamily: 'var(--mono)', color: 'var(--text3)' }}>{won(g.prevAmt)}</td>
+                            <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: 700 }}>{won(g.curAmt)}</td>
+                            <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: 700, color: sec.color }}>{g.d > 0 ? '+' : '-'}{wonShort(Math.abs(g.d))}</td>
+                            <td className="r" style={{ fontFamily: 'var(--mono)', color: sec.color, fontWeight: 700 }}>
+                              {rate === null ? '신규' : `${rate > 0 ? '+' : ''}${rate.toFixed(0)}%`}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text3)', lineHeight: 1.7 }}>
+            · 매출액 = 단가 × 수량(반품 음수 반영, 증정·시식 0). 수량 = 판매수량(증정·시식 제외, 반품 음수).<br />
+            · 재구매율 = 재구매건수 ÷ 회원건수(신규+재구매), 생애 최초 구매 1건만 신규로 판정. 최소 회원건수 미만 상품은 제외.<br />
+            · 급증·급감은 전월대비 매출액 증감 기준 상위 {TOP_SD}개. 집계 범위는 매출조회 '매장매출'과 동일(특판·강좌·테스트매장 제외).
           </div>
         </>
       )}
