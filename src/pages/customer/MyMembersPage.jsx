@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { supabase } from '../../lib/supabase';
-import { GradeBadge } from '../../lib/utils';
+import { GradeBadge, toast } from '../../lib/utils';
 import { GRADE_TABLE } from '../../lib/constants';
 
 const PAGE_SIZE = 100;
@@ -36,6 +36,13 @@ export default function MyMembersPage({ profile }) {
   const [fMine,    setFMine]    = useState(false);
   const [fGrade,   setFGrade]   = useState(''); // '' = 전체 등급
   const [page,     setPage]     = useState(0);
+  // 상품명으로 회원검색
+  const [fProduct,   setFProduct]   = useState('');
+  const [prodMatch,  setProdMatch]  = useState(null); // null=비활성 / { map:{custId:최신구매일}, kw }
+  const [prodLoading,setProdLoading]= useState(false);
+  // 회원 메모
+  const [memoText,   setMemoText]   = useState('');
+  const [memoSaving, setMemoSaving] = useState(false);
 
   // Supabase 1000행 제한 우회 — 전체 조회
   const fetchMembers = useCallback(async () => {
@@ -93,18 +100,81 @@ export default function MyMembersPage({ profile }) {
     setLoadingP(false);
   };
 
-  const handleSelect = (m) => { setSelected(m); fetchPurchases(m.id); };
+  const handleSelect = (m) => { setSelected(m); setMemoText(m.memo || ''); fetchPurchases(m.id); };
+
+  // 상품명으로 회원검색 — 현재 매장+지점의 sales 중 상품명 포함 건을 산 회원만, 최신 구매순
+  const runProductSearch = useCallback(async () => {
+    const kw = fProduct.trim();
+    if (!kw) { setProdMatch(null); setPage(0); return; }
+    setProdLoading(true);
+    const CHUNK = 1000;
+    let from = 0;
+    const map = {}; // custId -> 최신 sold_at
+    while (true) {
+      const { data, error } = await supabase.from('sales')
+        .select('customer_id, sold_at, products!inner(name)')
+        .eq('store_name', profile.department)
+        .eq('branch_name', profile.branch)
+        .not('customer_id', 'is', null)
+        .ilike('products.name', `%${kw}%`)
+        .order('sold_at', { ascending: false })
+        .range(from, from + CHUNK - 1);
+      if (error) { toast('상품검색 실패: ' + error.message, 'err'); break; }
+      if (!data?.length) break;
+      for (const s of data) {
+        if (!s.customer_id) continue;
+        if (!map[s.customer_id] || String(s.sold_at) > String(map[s.customer_id])) map[s.customer_id] = s.sold_at;
+      }
+      if (data.length < CHUNK) break;
+      from += CHUNK;
+    }
+    setProdMatch({ map, kw });
+    setPage(0);
+    setProdLoading(false);
+  }, [fProduct, profile.department, profile.branch]);
+
+  const clearProductSearch = () => { setProdMatch(null); setFProduct(''); setPage(0); };
+
+  // 메모 저장/삭제
+  const saveMemo = async () => {
+    if (!selected || memoSaving) return;
+    setMemoSaving(true);
+    const val = memoText.trim() || null;
+    const { error } = await supabase.from('customers').update({ memo: val }).eq('id', selected.id);
+    setMemoSaving(false);
+    if (error) { toast('메모 저장 실패: ' + error.message, 'err'); return; }
+    toast('메모 저장 완료', 'ok');
+    setSelected(s => (s ? { ...s, memo: val } : s));
+    setMembers(ms => ms.map(m => m.id === selected.id ? { ...m, memo: val } : m));
+  };
+  const deleteMemo = async () => {
+    if (!selected || memoSaving) return;
+    if (!window.confirm('메모를 삭제하시겠습니까?')) return;
+    setMemoSaving(true);
+    const { error } = await supabase.from('customers').update({ memo: null }).eq('id', selected.id);
+    setMemoSaving(false);
+    if (error) { toast('메모 삭제 실패: ' + error.message, 'err'); return; }
+    toast('메모 삭제 완료', 'ok');
+    setMemoText('');
+    setSelected(s => (s ? { ...s, memo: null } : s));
+    setMembers(ms => ms.map(m => m.id === selected.id ? { ...m, memo: null } : m));
+  };
 
   const filtered = useMemo(() => {
     let r = members;
     if (fMine) r = r.filter(m => m.manager_name === profile.name);
     if (fGrade) r = r.filter(m => (m.grade || '패밀리') === fGrade);
+    if (prodMatch) {
+      r = r.filter(m => prodMatch.map[m.id]);
+      // 해당 상품 최신 구매순
+      r = r.slice().sort((a, b) => String(prodMatch.map[b.id] || '').localeCompare(String(prodMatch.map[a.id] || '')));
+    }
     if (fSearch) {
       const q = fSearch.toLowerCase();
       r = r.filter(m => m.name.toLowerCase().includes(q) || m.phone.includes(q));
     }
     return r;
-  }, [members, fSearch, fMine, fGrade, profile.name]);
+  }, [members, fSearch, fMine, fGrade, prodMatch, profile.name]);
 
   useEffect(() => { setPage(0); }, [fSearch, fMine, fGrade]);
 
@@ -173,6 +243,27 @@ export default function MyMembersPage({ profile }) {
           </div>
         </div>
 
+        {/* 상품명으로 회원검색 */}
+        <div style={{ display:'flex', gap:8, marginBottom:10, flexWrap:'wrap', alignItems:'center' }}>
+          <span style={{ fontSize:12, fontWeight:700, color:'var(--text3)' }}>🛒 상품 구매자</span>
+          <input className="finput" value={fProduct} onChange={e => setFProduct(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') runProductSearch(); }}
+            placeholder="상품명 입력 후 Enter (예: 산양유)" style={{ flex:1, maxWidth:280 }}/>
+          <button type="button" onClick={runProductSearch} disabled={prodLoading}
+            style={{ height:34, padding:'0 16px', border:'1px solid var(--accent)', borderRadius:'var(--radius)',
+              background:'var(--accent)', color:'#fff', fontWeight:700, fontSize:12, cursor:'pointer', opacity: prodLoading ? 0.6 : 1 }}>
+            {prodLoading ? '검색중…' : '검색'}
+          </button>
+          {prodMatch && (
+            <>
+              <button type="button" className="btn-ghost" onClick={clearProductSearch}>✕ 해제</button>
+              <span style={{ fontSize:12, fontWeight:700, color:'var(--accent)' }}>
+                '{prodMatch.kw}' 구매회원 {filtered.length.toLocaleString()}명 (최신순)
+              </span>
+            </>
+          )}
+        </div>
+
         {loading ? <div className="empty"><span className="spinner"/></div>
           : filtered.length === 0 ? <div className="empty">등록된 회원이 없습니다</div>
           : <>
@@ -201,7 +292,7 @@ export default function MyMembersPage({ profile }) {
                     const dispAmt = ov ? ov.amt : (m.total_purchase || 0);
                     return (
                     <tr key={m.id} style={{cursor:'pointer'}} onClick={() => handleSelect(m)}>
-                      <td><strong style={{fontSize:13}}>{m.name}</strong></td>
+                      <td><strong style={{fontSize:13}}>{m.name}</strong>{m.memo && <span title={m.memo} style={{marginLeft:4, cursor:'help'}}>📝</span>}</td>
                       <td><GradeBadge grade={m.grade || '패밀리'}/></td>
                       <td className="mono" style={{fontSize:12}}>{m.phone}</td>
                       <td className="r" style={{fontFamily:'var(--mono)', fontSize:12}}>{dispCnt.toLocaleString()}건</td>
@@ -318,6 +409,29 @@ export default function MyMembersPage({ profile }) {
                     <div style={{ fontSize:16, fontWeight:700, color: s.color || 'var(--accent)', fontFamily:'var(--mono)', marginTop:4 }}>{s.value}</div>
                   </div>
                 ))}
+              </div>
+
+              {/* 회원 메모 */}
+              <div style={{ marginBottom:16, paddingBottom:16, borderBottom:'1px solid var(--border)' }}>
+                <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:8 }}>
+                  <div style={{ fontSize:13, fontWeight:700, color:'var(--text)' }}>📝 메모 (특이사항)</div>
+                  <div style={{ marginLeft:'auto', display:'flex', gap:6 }}>
+                    <button type="button" onClick={saveMemo} disabled={memoSaving}
+                      style={{ height:30, padding:'0 14px', border:'1px solid var(--accent)', borderRadius:'var(--radius)',
+                        background:'var(--accent)', color:'#fff', fontWeight:700, fontSize:12, cursor:'pointer', opacity: memoSaving ? 0.6 : 1 }}>
+                      {memoSaving ? '저장중…' : '저장'}
+                    </button>
+                    <button type="button" onClick={deleteMemo} disabled={memoSaving || !(selected.memo)}
+                      style={{ height:30, padding:'0 12px', border:'1px solid var(--border)', borderRadius:'var(--radius)',
+                        background:'#fff', color:'var(--danger)', fontWeight:700, fontSize:12, cursor: (selected.memo) ? 'pointer' : 'default', opacity: (selected.memo) ? 1 : 0.4 }}>
+                      삭제
+                    </button>
+                  </div>
+                </div>
+                <textarea value={memoText} onChange={e => setMemoText(e.target.value)}
+                  placeholder="이 회원의 특이사항을 입력하세요 (예: 산양유 알레르기, 재구매 주기 등)"
+                  style={{ width:'100%', minHeight:72, resize:'vertical', padding:'10px 12px', fontSize:13, lineHeight:1.5,
+                    border:'1px solid var(--border)', borderRadius:'var(--radius)', fontFamily:'inherit', boxSizing:'border-box' }}/>
               </div>
 
               {/* 구매 이력 */}
