@@ -681,6 +681,13 @@ function BuyerAnalysisReport() {
   const CHART_H = 180;
 
   const labelOf = (k) => (k === 'nw' ? '신규' : k === 'rp' ? '재구매' : '비회원');
+  // 좁은 막대 위 축약 표기 (만/억)
+  const wonShort = (v) => {
+    if (!v) return '';
+    if (v >= 100000000) return `${(v / 100000000).toFixed(v >= 1000000000 ? 0 : 1)}억`;
+    if (v >= 10000) return `${Math.round(v / 10000).toLocaleString()}만`;
+    return v.toLocaleString();
+  };
 
   const quickBtn = (active) => ({
     height: 32, padding: '0 10px', border: '2px solid', borderRadius: 'var(--radius)',
@@ -835,7 +842,8 @@ function BuyerAnalysisReport() {
                     const dow = new Date(d.date + 'T00:00:00').getDay();
                     const weekend = dow === 0 || dow === 6;
                     return (
-                      <div key={d.date} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, minWidth: 14, flex: '1 0 14px' }}>
+                      <div key={d.date} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, minWidth: 18, flex: '1 0 18px' }}>
+                        <div style={{ fontSize: 9, fontFamily: 'var(--mono)', color: 'var(--text3)', height: 11, whiteSpace: 'nowrap' }}>{sum > 0 ? wonShort(sum) : ''}</div>
                         <div style={{ width: '100%', maxWidth: 24, height: CHART_H, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', borderRadius: 3, overflow: 'hidden', background: '#f4f4f4' }} title={`${d.date} · 합 ${won(sum)}원`}>
                           {seg('nw', CLR.nw)}
                           {seg('rp', CLR.rp)}
