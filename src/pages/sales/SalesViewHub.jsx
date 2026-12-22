@@ -32,23 +32,11 @@ export default function SalesViewHub({ setPage }) {
   const fetchAll = useCallback(async () => {
     setLoading(true);
     try {
-      // 매장매출 — sales (페이징)
-      const PAGE = 1000;
-      let allSales = [];
-      let start = 0;
-      while (true) {
-        const { data, error } = await supabase.from('sales')
-          .select('sold_at, store_name, branch_name, price, quantity, payment')
-          .neq('payment', '구매이력')
-          .gte('sold_at', appliedFrom).lte('sold_at', appliedTo)
-          .range(start, start + PAGE - 1);
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-        allSales.push(...data);
-        if (data.length < PAGE) break;
-        start += PAGE;
-      }
-      setStoreRows(allSales.filter(r => !isTestStore(r.store_name)));  // 테스트매장 제외
+      // 매장매출 — 신규/재구매/비회원 구분 집계 RPC (매장/지점/일자/결제/구분별 사전집계)
+      const { data: nrData, error: nrErr } = await supabase
+        .rpc('hq_sales_newrepeat', { p_from: appliedFrom, p_to: appliedTo });
+      if (nrErr) throw nrErr;
+      setStoreRows((nrData || []).filter(r => !isTestStore(r.store_name)));  // 테스트매장 제외
 
       // 특판매출
       const { data: bizData, error: bizErr } = await supabase.from('biz_sales')
@@ -101,6 +89,42 @@ export default function SalesViewHub({ setPage }) {
     return list;
   };
 
+  // 매장매출 전용 그룹화 — RPC 사전집계행(klass/cnt/amt)을 매장·지점별로 묶고 신규/재구매/비회원 분리
+  const groupStore = (rows, keyFn, labelFn) => {
+    const map = new Map();
+    for (const r of rows) {
+      const k = keyFn(r);
+      if (!k) continue;
+      const cnt = Number(r.cnt) || 0;
+      const amt = Math.round(Number(r.amt) || 0);
+      let g = map.get(k);
+      if (!g) {
+        g = { key: k, label: labelFn(r), count: 0, total: 0,
+          newCnt: 0, newAmt: 0, repCnt: 0, repAmt: 0, guestCnt: 0, guestAmt: 0, daily: new Map() };
+        map.set(k, g);
+      }
+      g.count += cnt; g.total += amt;
+      if (r.klass === 'new')        { g.newCnt   += cnt; g.newAmt   += amt; }
+      else if (r.klass === 'guest') { g.guestCnt += cnt; g.guestAmt += amt; }
+      else                          { g.repCnt   += cnt; g.repAmt   += amt; }
+      const d = r.sold_at;
+      if (d) {
+        const de = g.daily.get(d) || { date: d, count: 0, amt: 0, newAmt: 0, repAmt: 0, guestAmt: 0 };
+        de.count += cnt; de.amt += amt;
+        if (r.klass === 'new')        de.newAmt   += amt;
+        else if (r.klass === 'guest') de.guestAmt += amt;
+        else                          de.repAmt   += amt;
+        g.daily.set(d, de);
+      }
+    }
+    const list = Array.from(map.values()).map(g => ({
+      ...g,
+      daily: Array.from(g.daily.values()).sort((a, b) => a.date.localeCompare(b.date)),
+    }));
+    list.sort((a, b) => b.total - a.total);
+    return list;
+  };
+
   // 매장매출 = 강좌매출(결제='강좌매출') 제외
   const storeRegularRows = useMemo(() => storeRows.filter(r => r.payment !== '강좌매출'), [storeRows]);
   // 특판매출로 잡을 sales (store_name='특판' 또는 과거 통합 점포명) / 그 외는 일반 매장
@@ -110,13 +134,12 @@ export default function SalesViewHub({ setPage }) {
   // 강좌매출(신규) = 판매입력에서 결제 '강좌매출'로 잡힌 sales
   const lectureSalesTotal = useMemo(() => storeRows
     .filter(r => r.payment === '강좌매출')
-    .reduce((s, r) => s + Math.round((Number(r.price)||0) * (Number(r.quantity)||0)), 0), [storeRows]);
+    .reduce((s, r) => s + Math.round(Number(r.amt) || 0), 0), [storeRows]);
 
-  const storeGroups   = useMemo(() => groupBy(
+  const storeGroups   = useMemo(() => groupStore(
     realStoreRows,
     r => `${r.store_name||''}|${r.branch_name||''}`,
-    r => `${r.store_name||''} ${r.branch_name||''}`.trim(),
-    r => (Number(r.price)||0) * (Number(r.quantity)||0)
+    r => `${r.store_name||''} ${r.branch_name||''}`.trim()
   ), [realStoreRows]);
 
   // 특판매출 = biz_sales(B2B 거래처) + 특판 sales(지점별)
@@ -126,11 +149,10 @@ export default function SalesViewHub({ setPage }) {
     r => r.company_name || '(미지정)',
     r => (Number(r.supply_price)||0) * (Number(r.quantity)||0)
   ), [bizRows]);
-  const specialSalesGroups = useMemo(() => groupBy(
+  const specialSalesGroups = useMemo(() => groupStore(
     specialSalesRows,
     r => `특판|${r.branch_name || r.store_name || '미지정'}`,
-    r => r.branch_name || r.store_name || '(미지정)',
-    r => (Number(r.price)||0) * (Number(r.quantity)||0)
+    r => r.branch_name || r.store_name || '(미지정)'
   ), [specialSalesRows]);
   const bizGroups = useMemo(
     () => [...bizSalesGroups, ...specialSalesGroups].sort((a,b) => b.total - a.total),
@@ -145,6 +167,10 @@ export default function SalesViewHub({ setPage }) {
   ), [lectureRows]);
 
   const storeTotal   = useMemo(() => storeGroups.reduce((s,g) => s + g.total, 0), [storeGroups]);
+  // 매장매출 신규/재구매/비회원 합계
+  const storeNewTotal    = useMemo(() => storeGroups.reduce((s,g) => s + g.newAmt,   0), [storeGroups]);
+  const storeRepeatTotal = useMemo(() => storeGroups.reduce((s,g) => s + g.repAmt,   0), [storeGroups]);
+  const storeGuestTotal  = useMemo(() => storeGroups.reduce((s,g) => s + g.guestAmt, 0), [storeGroups]);
   const bizTotal     = useMemo(() => bizGroups.reduce((s,g) => s + g.total, 0), [bizGroups]);
   const oldLectureTotal = useMemo(() => lectureGroups.reduce((s,g) => s + g.total, 0), [lectureGroups]);
   const lectureTotal = oldLectureTotal + lectureSalesTotal; // 과거 lecture_sales + 신규 판매입력 강좌
@@ -173,8 +199,8 @@ export default function SalesViewHub({ setPage }) {
     }
   };
 
-  // 그룹 카드 (특판: 거래처 / 매장·강좌: 매장+지점)
-  const SectionCard = ({ title, icon, groups, total, color, kind, headerOnClick, subjectLabel }) => (
+  // 그룹 카드 (특판: 거래처 / 매장·강좌: 매장+지점). breakdown=true면 신규/재구매/비회원 컬럼 추가
+  const SectionCard = ({ title, icon, groups, total, color, kind, headerOnClick, subjectLabel, breakdown }) => (
     <div className="card" style={{padding:0, overflow:'hidden'}}>
       <div style={{display:'flex', alignItems:'center', gap:10, padding:'12px 16px', borderBottom:'1px solid var(--border)', background:'#fafafa', cursor: headerOnClick ? 'pointer' : 'default'}} onClick={headerOnClick}>
         <span style={{fontSize:18}}>{icon}</span>
@@ -193,6 +219,9 @@ export default function SalesViewHub({ setPage }) {
               <tr>
                 <th>{subjectLabel}</th>
                 <th className="r">판매건수</th>
+                {breakdown && <th className="r" style={{color:'#2e7d32'}}>🆕 신규매출</th>}
+                {breakdown && <th className="r" style={{color:'#1565C0'}}>🔁 재구매매출</th>}
+                {breakdown && <th className="r" style={{color:'var(--text3)'}}>👤 비회원매출</th>}
                 <th className="r">매출액</th>
                 <th style={{width:100, textAlign:'center'}}>상세</th>
               </tr>
@@ -202,10 +231,13 @@ export default function SalesViewHub({ setPage }) {
                 <tr key={g.key}>
                   <td style={{fontWeight:600}}>{g.label}</td>
                   <td className="r" style={{fontFamily:'var(--mono)'}}>{g.count.toLocaleString()}건</td>
+                  {breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#2e7d32'}}>{(g.newAmt||0).toLocaleString()}원</td>}
+                  {breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#1565C0'}}>{(g.repAmt||0).toLocaleString()}원</td>}
+                  {breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'var(--text3)'}}>{(g.guestAmt||0).toLocaleString()}원</td>}
                   <td className="r" style={{fontFamily:'var(--mono)', fontWeight:700, color}}>{g.total.toLocaleString()}원</td>
                   <td style={{textAlign:'center'}}>
                     <button className="btn btn-s" style={{padding:'2px 10px', fontSize:11}}
-                      onClick={() => setDrill({ kind, title: `${icon} ${g.label}`, daily: g.daily, total: g.total, count: g.count, color })}>
+                      onClick={() => setDrill({ kind, title: `${icon} ${g.label}`, daily: g.daily, total: g.total, count: g.count, color, breakdown })}>
                       상세보기
                     </button>
                   </td>
@@ -214,6 +246,9 @@ export default function SalesViewHub({ setPage }) {
               <tr style={{background:'#fafafa', fontWeight:700}}>
                 <td style={{textAlign:'right'}}>합계</td>
                 <td className="r" style={{fontFamily:'var(--mono)'}}>{groups.reduce((s,g)=>s+g.count,0).toLocaleString()}건</td>
+                {breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#2e7d32'}}>{groups.reduce((s,g)=>s+(g.newAmt||0),0).toLocaleString()}원</td>}
+                {breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#1565C0'}}>{groups.reduce((s,g)=>s+(g.repAmt||0),0).toLocaleString()}원</td>}
+                {breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'var(--text3)'}}>{groups.reduce((s,g)=>s+(g.guestAmt||0),0).toLocaleString()}원</td>}
                 <td className="r" style={{fontFamily:'var(--mono)', color}}>{total.toLocaleString()}원</td>
                 <td/>
               </tr>
@@ -293,8 +328,11 @@ export default function SalesViewHub({ setPage }) {
           <div className="salehub-amt" style={{fontSize:16, fontWeight:700, color:'var(--accent)', fontFamily:'var(--mono)'}}>
             {storeTotal.toLocaleString()}원
           </div>
-          <div style={{fontSize:11, color:'#6a1b9a', marginTop:6, fontWeight:600}}>
-            🎓 그 중 강좌매출 <b style={{fontFamily:'var(--mono)'}}>{lectureTotal.toLocaleString()}</b>원
+          <div style={{marginTop:8, display:'flex', flexDirection:'column', gap:3, fontSize:11, fontWeight:600}}>
+            <div style={{color:'#2e7d32'}}>🆕 신규매출 <b style={{fontFamily:'var(--mono)'}}>{storeNewTotal.toLocaleString()}</b>원</div>
+            <div style={{color:'#1565C0'}}>🔁 재구매매출 <b style={{fontFamily:'var(--mono)'}}>{storeRepeatTotal.toLocaleString()}</b>원</div>
+            <div style={{color:'var(--text3)'}}>👤 비회원매출 <b style={{fontFamily:'var(--mono)'}}>{storeGuestTotal.toLocaleString()}</b>원</div>
+            <div style={{color:'#6a1b9a'}}>🎓 그 중 강좌매출 <b style={{fontFamily:'var(--mono)'}}>{lectureTotal.toLocaleString()}</b>원</div>
           </div>
         </div>
         <div className="salehub-card" style={{background:'#fff', border:'1px solid var(--border)', borderRadius:'var(--radius)', padding:'14px 16px', minWidth:0}}>
@@ -307,7 +345,7 @@ export default function SalesViewHub({ setPage }) {
 
       {/* 매출 내역 3개 섹션 — 주체별 그룹 */}
       <div style={{display:'grid', gap:14}}>
-        <SectionCard title="매장 매출 내역 (강좌매출 포함)" icon="🏬" groups={storeGroups}   total={storeTotal}   color="var(--accent)" kind="store"   subjectLabel="매장 / 지점" headerOnClick={() => setPage('sales_list')}/>
+        <SectionCard title="매장 매출 내역" icon="🏬" groups={storeGroups}   total={storeTotal}   color="var(--accent)" kind="store"   subjectLabel="매장 / 지점" breakdown headerOnClick={() => setPage('sales_list')}/>
         <SectionCard title="특판 매출 내역" icon="🤝" groups={bizGroups}     total={bizTotal}     color="#1565C0"       kind="biz"     subjectLabel="거래처"     headerOnClick={() => setPage('biz_sales_view')}/>
       </div>
 
@@ -333,6 +371,9 @@ export default function SalesViewHub({ setPage }) {
                     <th>날짜</th>
                     <th>요일</th>
                     <th className="r">판매건수</th>
+                    {drill.breakdown && <th className="r" style={{color:'#2e7d32'}}>신규</th>}
+                    {drill.breakdown && <th className="r" style={{color:'#1565C0'}}>재구매</th>}
+                    {drill.breakdown && <th className="r" style={{color:'var(--text3)'}}>비회원</th>}
                     <th className="r">매출액</th>
                   </tr>
                 </thead>
@@ -345,6 +386,9 @@ export default function SalesViewHub({ setPage }) {
                         <td className="mono">{r.date}</td>
                         <td style={{fontWeight:700, color: isSun?'var(--danger)':isSat?'var(--accent2)':'var(--text)'}}>{dow}</td>
                         <td className="r" style={{fontFamily:'var(--mono)'}}>{r.count.toLocaleString()}건</td>
+                        {drill.breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#2e7d32'}}>{(r.newAmt||0).toLocaleString()}</td>}
+                        {drill.breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#1565C0'}}>{(r.repAmt||0).toLocaleString()}</td>}
+                        {drill.breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'var(--text3)'}}>{(r.guestAmt||0).toLocaleString()}</td>}
                         <td className="r" style={{fontFamily:'var(--mono)', fontWeight:700}}>{r.amt.toLocaleString()}원</td>
                       </tr>
                     );
@@ -352,6 +396,9 @@ export default function SalesViewHub({ setPage }) {
                   <tr style={{background:'#fafafa', fontWeight:700}}>
                     <td colSpan={2} style={{textAlign:'right'}}>합계</td>
                     <td className="r" style={{fontFamily:'var(--mono)'}}>{drill.count.toLocaleString()}건</td>
+                    {drill.breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#2e7d32'}}>{drill.daily.reduce((s,r)=>s+(r.newAmt||0),0).toLocaleString()}</td>}
+                    {drill.breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'#1565C0'}}>{drill.daily.reduce((s,r)=>s+(r.repAmt||0),0).toLocaleString()}</td>}
+                    {drill.breakdown && <td className="r" style={{fontFamily:'var(--mono)', color:'var(--text3)'}}>{drill.daily.reduce((s,r)=>s+(r.guestAmt||0),0).toLocaleString()}</td>}
                     <td className="r" style={{fontFamily:'var(--mono)', color:drill.color}}>{drill.total.toLocaleString()}원</td>
                   </tr>
                 </tbody>
