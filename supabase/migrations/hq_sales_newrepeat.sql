@@ -19,6 +19,8 @@ returns table (
 )
 language sql
 stable
+security definer           -- 함수 내부 sales 조회 시 RLS 우회(회원별 최초구매 반복조회 비용 폭증 방지). HQ 전용 집계.
+set search_path = public
 as $$
   with period as (
     -- 조회기간 매출(구매이력 제외)
@@ -63,4 +65,6 @@ as $$
 $$;
 
 -- 호출 권한 (PostgREST 경유)
-grant execute on function public.hq_sales_newrepeat(text, text) to anon, authenticated;
+-- 로그인 사용자만 호출(SECURITY DEFINER 이므로 anon 차단)
+revoke execute on function public.hq_sales_newrepeat(text, text) from anon;
+grant execute on function public.hq_sales_newrepeat(text, text) to authenticated;

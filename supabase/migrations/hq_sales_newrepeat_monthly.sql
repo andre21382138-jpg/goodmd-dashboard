@@ -10,6 +10,8 @@ create or replace function public.hq_sales_newrepeat_monthly(p_from text, p_to t
 returns table (store_name text, branch_name text, ym text, klass text, cnt bigint, amt numeric)
 language sql
 stable
+security definer           -- 함수 내부 sales 조회 시 RLS 우회. HQ 전용 집계.
+set search_path = public
 as $$
   with period as (
     select
@@ -44,4 +46,6 @@ as $$
   order by 1, 2, 3, 4
 $$;
 
-grant execute on function public.hq_sales_newrepeat_monthly(text, text) to anon, authenticated;
+-- 로그인 사용자만 호출(SECURITY DEFINER 이므로 anon 차단)
+revoke execute on function public.hq_sales_newrepeat_monthly(text, text) from anon;
+grant execute on function public.hq_sales_newrepeat_monthly(text, text) to authenticated;
