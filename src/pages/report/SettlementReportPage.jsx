@@ -562,9 +562,9 @@ function BuyerAnalysisReport() {
   const pad = (n) => String(n).padStart(2, '0');
   const f = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const todayStr = f(now);
-  const defFrom = f(new Date(now.getFullYear(), now.getMonth() - 5, 1)); // 최근 6개월 시작
+  const monthStart = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-01`; // 당월 1일
 
-  const [fFrom, setFFrom] = useState(defFrom);
+  const [fFrom, setFFrom] = useState(monthStart);
   const [fTo, setFTo]     = useState(todayStr);
   const [rows, setRows]   = useState([]);
   const [loading, setLoading]   = useState(false);
@@ -592,10 +592,12 @@ function BuyerAnalysisReport() {
   }, [fFrom, fTo]);
 
   const setRange = (type) => {
-    if (type === 'thismonth') { setFFrom(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-01`); setFTo(todayStr); }
-    else if (type === 'thisyear') { setFFrom(`${now.getFullYear()}-01-01`); setFTo(todayStr); }
-    else if (type === 'last6') { setFFrom(defFrom); setFTo(todayStr); }
-    else if (type === 'last12') { setFFrom(f(new Date(now.getFullYear(), now.getMonth() - 11, 1))); setFTo(todayStr); }
+    if (type === 'thismonth') { setFFrom(monthStart); setFTo(todayStr); }
+    else if (type === 'lastmonth') {
+      const first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const last  = new Date(now.getFullYear(), now.getMonth(), 0);
+      setFFrom(f(first)); setFTo(f(last));
+    }
   };
 
   // 통합 집계
@@ -668,10 +670,8 @@ function BuyerAnalysisReport() {
           <input type="date" className="fsel" value={fFrom} onChange={e => setFFrom(e.target.value)} title="시작일" />
           <span style={{ fontSize: 12, color: 'var(--text3)' }}>~</span>
           <input type="date" className="fsel" value={fTo} onChange={e => setFTo(e.target.value)} title="종료일" />
-          <button style={quickBtn(false)} onClick={() => setRange('thismonth')}>당월</button>
-          <button style={quickBtn(false)} onClick={() => setRange('last6')}>최근 6개월</button>
-          <button style={quickBtn(false)} onClick={() => setRange('last12')}>최근 12개월</button>
-          <button style={quickBtn(false)} onClick={() => setRange('thisyear')}>올해</button>
+          <button style={quickBtn(fFrom === monthStart && fTo === todayStr)} onClick={() => setRange('thismonth')}>당월</button>
+          <button style={quickBtn(false)} onClick={() => setRange('lastmonth')}>전월</button>
           <button className="btn btn-p" onClick={search} disabled={loading} style={{ minWidth: 90 }}>
             {loading ? <span className="spinner" /> : '🔍 조회'}
           </button>
