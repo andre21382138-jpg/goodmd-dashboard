@@ -1323,8 +1323,8 @@ function ProductAnalysisReport() {
                   <tr>
                     <th style={{ width: 44 }}>순위</th>
                     <th style={{ textAlign: 'left' }}>상품명</th>
-                    <th className="r">회원건수</th>
-                    <th className="r" style={{ color: CLR.rp }}>재구매</th>
+                    <th className="r">회원판매건수</th>
+                    <th className="r" style={{ color: CLR.rp }}>재구매건수</th>
                     <th className="r" style={{ width: 150 }}>재구매율</th>
                   </tr>
                 </thead>
