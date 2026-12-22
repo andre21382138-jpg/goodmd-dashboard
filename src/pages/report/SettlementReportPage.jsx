@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { supabase } from '../../lib/supabase';
 import { toast } from '../../lib/utils';
-import { STORE_MAP, STORE_NAMES } from '../../lib/constants';
+import { STORE_MAP, STORE_NAMES, isSpecialSalesStore, isTestStore } from '../../lib/constants';
 import { computeMonthlyLaborByBranch } from '../../lib/laborCost';
 
 // 결산 리포트 집계 대상 — 원본 업무보고서와 동일하게 정식 백화점 7개 체인만 (그린푸드·특판 제외)
@@ -34,8 +34,9 @@ export default function SettlementReportPage() {
       <div className="fbar" style={{ gap: 6, marginBottom: 12 }}>
         <button className={tab === 'weekly' ? 'btn btn-p' : 'btn-ghost'} onClick={() => setTab('weekly')}>주간</button>
         <button className={tab === 'monthly' ? 'btn btn-p' : 'btn-ghost'} onClick={() => setTab('monthly')}>월간</button>
+        <button className={tab === 'buyers' ? 'btn btn-p' : 'btn-ghost'} onClick={() => setTab('buyers')}>구매자분석</button>
       </div>
-      {tab === 'weekly' ? <WeeklyReport /> : <MonthlyReport />}
+      {tab === 'weekly' ? <WeeklyReport /> : tab === 'monthly' ? <MonthlyReport /> : <BuyerAnalysisReport />}
     </div>
   );
 }
@@ -545,6 +546,257 @@ function WeeklyReport() {
         · 매출 = 단가 × 수량, 구매이력 제외, 반품은 음수 반영. 당월·전월은 '동일 날짜(1일~금주 목요일)' 기준.<br />
         · 집계 대상: 정식 백화점 7개 체인(롯데·갤러리아·AK·현대·신세계·농협·대동). 그린푸드·특판은 제외(원본 업무보고서 기준).
       </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════
+// 구매자분석 — 기간 내 매장매출을 회원(신규/재구매)·비회원으로 구분
+//   · 분류: hq_sales_newrepeat RPC (회원 생애 최초 구매 1건=신규)
+//   · 범위: 매출조회의 '매장매출'과 동일 (특판·강좌·테스트매장 제외, 그린푸드 포함)
+// ════════════════════════════════════════════════════════════════
+const CLR = { nw: '#2e7d32', rp: '#1565C0', gu: '#9e9e9e' };
+
+function BuyerAnalysisReport() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const f = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const todayStr = f(now);
+  const defFrom = f(new Date(now.getFullYear(), now.getMonth() - 5, 1)); // 최근 6개월 시작
+
+  const [fFrom, setFFrom] = useState(defFrom);
+  const [fTo, setFTo]     = useState(todayStr);
+  const [rows, setRows]   = useState([]);
+  const [loading, setLoading]   = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [applied, setApplied]   = useState({ from: '', to: '' });
+
+  const search = useCallback(async () => {
+    if (!fFrom || !fTo) { toast('기간을 선택하세요', 'err'); return; }
+    if (fFrom > fTo)    { toast('시작일이 종료일보다 늦습니다', 'err'); return; }
+    setLoading(true);
+    try {
+      const { data, error } = await supabase.rpc('hq_sales_newrepeat', { p_from: fFrom, p_to: fTo });
+      if (error) throw error;
+      // 매장매출만: 특판·테스트매장·강좌매출 제외
+      const filtered = (data || []).filter(r =>
+        !isTestStore(r.store_name) && !isSpecialSalesStore(r.store_name) && r.payment !== '강좌매출'
+      );
+      setRows(filtered);
+      setApplied({ from: fFrom, to: fTo });
+      setSearched(true);
+    } catch (err) {
+      toast('조회 실패: ' + (err.message || err), 'err');
+    }
+    setLoading(false);
+  }, [fFrom, fTo]);
+
+  const setRange = (type) => {
+    if (type === 'thismonth') { setFFrom(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-01`); setFTo(todayStr); }
+    else if (type === 'thisyear') { setFFrom(`${now.getFullYear()}-01-01`); setFTo(todayStr); }
+    else if (type === 'last6') { setFFrom(defFrom); setFTo(todayStr); }
+    else if (type === 'last12') { setFFrom(f(new Date(now.getFullYear(), now.getMonth() - 11, 1))); setFTo(todayStr); }
+  };
+
+  // 통합 집계
+  const totals = useMemo(() => {
+    let nw = 0, rp = 0, gu = 0;
+    for (const r of rows) {
+      const amt = Math.round(Number(r.amt) || 0);
+      if (r.klass === 'new') nw += amt; else if (r.klass === 'guest') gu += amt; else rp += amt;
+    }
+    const member = nw + rp, total = member + gu;
+    return { nw, rp, gu, member, total };
+  }, [rows]);
+
+  // 월별 집계
+  const monthly = useMemo(() => {
+    const m = new Map();
+    for (const r of rows) {
+      const ym = String(r.sold_at).slice(0, 7);
+      if (!ym) continue;
+      const amt = Math.round(Number(r.amt) || 0);
+      const g = m.get(ym) || { ym, nw: 0, rp: 0, gu: 0 };
+      if (r.klass === 'new') g.nw += amt; else if (r.klass === 'guest') g.gu += amt; else g.rp += amt;
+      m.set(ym, g);
+    }
+    return Array.from(m.values())
+      .map(g => ({ ...g, total: g.nw + g.rp + g.gu }))
+      .sort((a, b) => a.ym.localeCompare(b.ym));
+  }, [rows]);
+
+  // 매장별 집계
+  const byStore = useMemo(() => {
+    const m = new Map();
+    for (const r of rows) {
+      const key = `${r.store_name || ''}|${r.branch_name || ''}`;
+      const g = m.get(key) || { key, label: `${r.store_name || ''} ${r.branch_name || ''}`.trim() || '(미지정)', nw: 0, rp: 0, gu: 0 };
+      const amt = Math.round(Number(r.amt) || 0);
+      if (r.klass === 'new') g.nw += amt; else if (r.klass === 'guest') g.gu += amt; else g.rp += amt;
+      m.set(key, g);
+    }
+    return Array.from(m.values())
+      .map(g => ({ ...g, member: g.nw + g.rp, total: g.nw + g.rp + g.gu }))
+      .sort((a, b) => b.total - a.total);
+  }, [rows]);
+
+  const pct = (part, whole) => (whole > 0 ? (part / whole * 100) : 0);
+  const pctStr = (part, whole) => `${pct(part, whole).toFixed(1)}%`;
+  const maxMonth = useMemo(() => Math.max(1, ...monthly.map(m => m.total)), [monthly]);
+
+  const Legend = () => (
+    <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 11, fontWeight: 600 }}>
+      <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><i style={{ width: 11, height: 11, borderRadius: 2, background: CLR.nw, display: 'inline-block' }} />신규 회원구매</span>
+      <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><i style={{ width: 11, height: 11, borderRadius: 2, background: CLR.rp, display: 'inline-block' }} />재구매</span>
+      <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><i style={{ width: 11, height: 11, borderRadius: 2, background: CLR.gu, display: 'inline-block' }} />비회원구매</span>
+    </div>
+  );
+
+  const quickBtn = (active) => ({
+    height: 32, padding: '0 10px', border: '2px solid', borderRadius: 'var(--radius)',
+    fontSize: 11, fontWeight: 700, cursor: 'pointer',
+    borderColor: active ? 'var(--accent)' : 'var(--border)',
+    background: active ? '#fff3e0' : '#fff', color: active ? 'var(--accent)' : 'var(--text2)',
+  });
+
+  return (
+    <div>
+      {/* 기간 선택 */}
+      <div className="card">
+        <div className="card-label">📅 기간 선택</div>
+        <div className="fbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <input type="date" className="fsel" value={fFrom} onChange={e => setFFrom(e.target.value)} title="시작일" />
+          <span style={{ fontSize: 12, color: 'var(--text3)' }}>~</span>
+          <input type="date" className="fsel" value={fTo} onChange={e => setFTo(e.target.value)} title="종료일" />
+          <button style={quickBtn(false)} onClick={() => setRange('thismonth')}>당월</button>
+          <button style={quickBtn(false)} onClick={() => setRange('last6')}>최근 6개월</button>
+          <button style={quickBtn(false)} onClick={() => setRange('last12')}>최근 12개월</button>
+          <button style={quickBtn(false)} onClick={() => setRange('thisyear')}>올해</button>
+          <button className="btn btn-p" onClick={search} disabled={loading} style={{ minWidth: 90 }}>
+            {loading ? <span className="spinner" /> : '🔍 조회'}
+          </button>
+        </div>
+      </div>
+
+      {!searched ? (
+        <div className="card"><div className="empty" style={{ padding: '32px 0' }}>기간을 선택하고 조회하세요</div></div>
+      ) : rows.length === 0 ? (
+        <div className="card"><div className="empty" style={{ padding: '32px 0' }}>해당 기간 매장매출이 없습니다</div></div>
+      ) : (
+        <>
+          {/* 통합 요약 */}
+          <div className="card">
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 4, flexWrap: 'wrap' }}>
+              <div className="card-label" style={{ padding: 0 }}>🏬 전체매장 통합</div>
+              <span style={{ fontSize: 11, color: 'var(--text3)', fontFamily: 'var(--mono)' }}>{applied.from} ~ {applied.to}</span>
+              <span style={{ marginLeft: 'auto', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 18 }}>총 {won(totals.total)}원</span>
+            </div>
+            {/* 100% 비율 바 */}
+            <div style={{ display: 'flex', height: 22, borderRadius: 6, overflow: 'hidden', margin: '10px 0 12px', border: '1px solid var(--border)' }}>
+              <div style={{ width: `${pct(totals.nw, totals.total)}%`, background: CLR.nw }} title={`신규 ${pctStr(totals.nw, totals.total)}`} />
+              <div style={{ width: `${pct(totals.rp, totals.total)}%`, background: CLR.rp }} title={`재구매 ${pctStr(totals.rp, totals.total)}`} />
+              <div style={{ width: `${pct(totals.gu, totals.total)}%`, background: CLR.gu }} title={`비회원 ${pctStr(totals.gu, totals.total)}`} />
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
+              {[
+                { label: '🧑‍🤝‍🧑 회원매출', amt: totals.member, color: 'var(--text)', sub: `${pctStr(totals.member, totals.total)}` },
+                { label: '🆕 신규 회원구매', amt: totals.nw, color: CLR.nw, sub: `${pctStr(totals.nw, totals.total)}` },
+                { label: '🔁 재구매', amt: totals.rp, color: CLR.rp, sub: `${pctStr(totals.rp, totals.total)}` },
+                { label: '👤 비회원매출', amt: totals.gu, color: CLR.gu, sub: `${pctStr(totals.gu, totals.total)}` },
+              ].map(c => (
+                <div key={c.label} style={{ background: '#fafafa', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '12px 14px' }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text2)', marginBottom: 6 }}>{c.label}</div>
+                  <div style={{ fontSize: 17, fontWeight: 700, fontFamily: 'var(--mono)', color: c.color }}>{won(c.amt)}원</div>
+                  <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 2, fontFamily: 'var(--mono)' }}>{c.sub}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 월별 그래프 */}
+          <div className="card">
+            <div style={{ display: 'flex', alignItems: 'center', marginBottom: 12, gap: 10, flexWrap: 'wrap' }}>
+              <div className="card-label" style={{ padding: 0 }}>📊 월별 구매 구성 (신규 / 재구매 / 비회원)</div>
+              <div style={{ marginLeft: 'auto' }}><Legend /></div>
+            </div>
+            <div style={{ display: 'flex', gap: 14, alignItems: 'flex-end', overflowX: 'auto', paddingBottom: 6, minHeight: 200 }}>
+              {monthly.map(m => {
+                const h = Math.round(pct(m.total, maxMonth) * 1.6); // 최대 160px
+                const seg = (v, bg) => v > 0 ? <div style={{ height: `${Math.round(h * (v / (m.total || 1)))}px`, background: bg, minHeight: v > 0 ? 2 : 0 }} title={`${won(v)}원`} /> : null;
+                return (
+                  <div key={m.ym} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, minWidth: 54 }}>
+                    <div style={{ fontSize: 10, fontFamily: 'var(--mono)', color: 'var(--text3)' }}>{won(m.total)}</div>
+                    <div style={{ width: 40, height: 160, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', borderRadius: 4, overflow: 'hidden', background: '#f2f2f2' }}>
+                      {seg(m.nw, CLR.nw)}
+                      {seg(m.rp, CLR.rp)}
+                      {seg(m.gu, CLR.gu)}
+                    </div>
+                    <div style={{ fontSize: 11, fontWeight: 700 }}>{m.ym.slice(2).replace('-', '.')}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 매장별 */}
+          <div className="card" style={{ padding: 0 }}>
+            <div className="card-label" style={{ padding: '16px 20px 8px' }}>🏬 매장별 회원/비회원 매출 ({byStore.length}곳)</div>
+            <div className="twrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>매장 / 지점</th>
+                    <th className="r" style={{ color: CLR.nw }}>🆕 신규</th>
+                    <th className="r" style={{ color: CLR.rp }}>🔁 재구매</th>
+                    <th className="r">🧑‍🤝‍🧑 회원매출</th>
+                    <th className="r" style={{ color: CLR.gu }}>👤 비회원</th>
+                    <th className="r">총매출</th>
+                    <th style={{ width: 160 }}>구성비</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {byStore.map(g => (
+                    <tr key={g.key}>
+                      <td style={{ fontWeight: 600 }}>{g.label}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>{won(g.nw)}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>{won(g.rp)}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: 700 }}>
+                        {won(g.member)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(g.member, g.total)}</span>
+                      </td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.gu }}>
+                        {won(g.gu)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(g.gu, g.total)}</span>
+                      </td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: 700 }}>{won(g.total)}</td>
+                      <td>
+                        <div style={{ display: 'flex', height: 12, borderRadius: 3, overflow: 'hidden', border: '1px solid var(--border)' }}>
+                          <div style={{ width: `${pct(g.nw, g.total)}%`, background: CLR.nw }} />
+                          <div style={{ width: `${pct(g.rp, g.total)}%`, background: CLR.rp }} />
+                          <div style={{ width: `${pct(g.gu, g.total)}%`, background: CLR.gu }} />
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  <tr style={{ background: '#fafafa', fontWeight: 700 }}>
+                    <td style={{ textAlign: 'right' }}>합계</td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>{won(totals.nw)}</td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>{won(totals.rp)}</td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)' }}>{won(totals.member)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(totals.member, totals.total)}</span></td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.gu }}>{won(totals.gu)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(totals.gu, totals.total)}</span></td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)' }}>{won(totals.total)}</td>
+                    <td />
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text3)', lineHeight: 1.7 }}>
+            · 신규 = 각 회원의 생애 최초 구매 1건(전체 이력·과거 구매이력 포함 판정), 그 외 회원 구매는 재구매.<br />
+            · 비회원 = 회원 연결 없는 판매. 매출 = 단가 × 수량, 구매이력 제외.<br />
+            · 집계 범위는 매출조회의 '매장매출'과 동일 (특판·강좌·테스트매장 제외).
+          </div>
+        </>
+      )}
     </div>
   );
 }
