@@ -608,12 +608,12 @@ function BuyerAnalysisReport() {
       const prev = fetched[1];  // 전월(증감 기준)
       setRows(cur.rows);
       setPrevRows(prev.rows);
-      // 월별 재구매율 = 재구매매출 ÷ 회원매출(신규+재구매)
+      // 월별 재구매율 = 재구매건수 ÷ 회원건수(신규+재구매)
       const tr = fetched.map((fm, i) => {
         let nw = 0, rp = 0;
         for (const r of fm.rows) {
-          const amt = Math.round(Number(r.amt) || 0);
-          if (r.klass === 'new') nw += amt; else if (r.klass !== 'guest') rp += amt;
+          const cnt = Number(r.cnt) || 0;
+          if (r.klass === 'new') nw += cnt; else if (r.klass !== 'guest') rp += cnt;
         }
         const member = nw + rp;
         return { ym: `${months[i].y}-${pad(months[i].m)}`, nw, rp, member, rate: member > 0 ? rp / member * 100 : 0 };
@@ -783,7 +783,7 @@ function BuyerAnalysisReport() {
                     <div style={{ fontSize: 15, fontWeight: 700, color: CLR.rp, fontFamily: 'var(--mono)' }}>{t.rate.toFixed(1)}%</div>
                     <div style={{ width: 52, height: 150, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
                       <div style={{ height: `${h}px`, background: CLR.rp, borderRadius: '4px 4px 0 0', minHeight: t.rate > 0 ? 3 : 0 }}
-                        title={`재구매 ${won(t.rp)}원 / 회원 ${won(t.member)}원`} />
+                        title={`재구매 ${t.rp.toLocaleString()}건 / 회원 ${t.member.toLocaleString()}건`} />
                     </div>
                     <div style={{ fontSize: 13, fontWeight: 700 }}>{Number(t.ym.slice(5))}월</div>
                     <div style={{ fontSize: 9, color: 'var(--text3)' }}>{t.ym.slice(0, 4)}</div>
@@ -791,7 +791,7 @@ function BuyerAnalysisReport() {
                 );
               })}
             </div>
-            <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 6 }}>· 재구매율 = 재구매매출 ÷ 회원매출(신규+재구매)</div>
+            <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 6 }}>· 재구매율 = 재구매건수 ÷ 회원건수(신규+재구매)</div>
           </div>
 
           {/* 통합 요약 */}
