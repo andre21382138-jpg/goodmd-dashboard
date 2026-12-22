@@ -761,6 +761,8 @@ function BuyerAnalysisReport() {
                       : null;
                     const dd = Number(d.date.slice(8, 10));
                     const xLabel = dd === 1 ? `${Number(d.date.slice(5, 7))}/1` : dd;
+                    const dow = new Date(d.date + 'T00:00:00').getDay(); // 0=일,6=토
+                    const weekend = dow === 0 || dow === 6;
                     return (
                       <div key={d.date} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, minWidth: 14, flex: '1 0 14px' }}>
                         <div style={{ fontSize: 9, fontFamily: 'var(--mono)', color: 'var(--text3)', height: 11 }}>{sum > 0 ? sum : ''}</div>
@@ -769,7 +771,7 @@ function BuyerAnalysisReport() {
                           {seg('rp', CLR.rp)}
                           {seg('gu', CLR.gu)}
                         </div>
-                        <div style={{ fontSize: 9, color: dd === 1 ? 'var(--accent)' : 'var(--text3)', fontWeight: dd === 1 ? 700 : 400, whiteSpace: 'nowrap' }}>{xLabel}</div>
+                        <div style={{ fontSize: 9, color: weekend ? 'var(--danger)' : dd === 1 ? 'var(--accent)' : 'var(--text3)', fontWeight: (weekend || dd === 1) ? 700 : 400, whiteSpace: 'nowrap' }}>{xLabel}</div>
                       </div>
                     );
                   })}
@@ -789,13 +791,16 @@ function BuyerAnalysisReport() {
               <table>
                 <thead>
                   <tr>
-                    <th>매장 / 지점</th>
+                    <th rowSpan={2}>매장 / 지점</th>
+                    <th className="r" colSpan={3} style={{ textAlign: 'center' }}>🧑‍🤝‍🧑 회원매출</th>
+                    <th className="r" rowSpan={2} style={{ color: CLR.gu }}>👤 비회원</th>
+                    <th className="r" rowSpan={2}>총매출</th>
+                    <th rowSpan={2} style={{ width: 160 }}>구성비</th>
+                  </tr>
+                  <tr>
                     <th className="r" style={{ color: CLR.nw }}>🆕 신규</th>
                     <th className="r" style={{ color: CLR.rp }}>🔁 재구매</th>
-                    <th className="r">🧑‍🤝‍🧑 회원매출</th>
-                    <th className="r" style={{ color: CLR.gu }}>👤 비회원</th>
-                    <th className="r">총매출</th>
-                    <th style={{ width: 160 }}>구성비</th>
+                    <th className="r">합계</th>
                   </tr>
                 </thead>
                 <tbody>
