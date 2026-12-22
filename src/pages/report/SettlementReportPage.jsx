@@ -1325,20 +1325,18 @@ function ProductAnalysisReport() {
                     <th style={{ textAlign: 'left' }}>상품명</th>
                     <th className="r">회원건수</th>
                     <th className="r" style={{ color: CLR.rp }}>재구매</th>
-                    <th className="r" style={{ color: CLR.nw }}>신규</th>
                     <th className="r" style={{ width: 150 }}>재구매율</th>
                   </tr>
                 </thead>
                 <tbody>
                   {repRank.length === 0 ? (
-                    <tr><td colSpan={6} className="empty">최소 회원건수({minMember}건) 이상 상품이 없습니다</td></tr>
+                    <tr><td colSpan={5} className="empty">최소 회원건수({minMember}건) 이상 상품이 없습니다</td></tr>
                   ) : repRank.map((g, i) => (
                     <tr key={g.key}>
                       <td style={{ textAlign: 'center', fontWeight: 700, color: i < 3 ? 'var(--accent)' : 'var(--text3)', fontFamily: 'var(--mono)' }}>{i + 1}</td>
                       <td style={{ fontWeight: 600 }}>{g.name}</td>
                       <td className="r" style={{ fontFamily: 'var(--mono)' }}>{g.member.toLocaleString()}</td>
                       <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>{g.rp.toLocaleString()}</td>
-                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>{g.nw.toLocaleString()}</td>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <div style={{ flex: 1, height: 10, background: '#eee', borderRadius: 3, overflow: 'hidden' }}>
