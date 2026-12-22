@@ -61,6 +61,17 @@ as $$
       when r.rn = 1 then 'new'
       else 'repeat'
     end
+  -- 페이지네이션(range) 안정성을 위해 정렬 고정
+  order by
+    r.store_name,
+    r.branch_name,
+    (r.sold_at::date)::text,
+    r.payment,
+    case
+      when r.customer_id is null then 'guest'
+      when r.rn = 1 then 'new'
+      else 'repeat'
+    end
 $$;
 
 -- 호출 권한 (PostgREST 경유)

@@ -577,10 +577,22 @@ function BuyerAnalysisReport() {
     if (fFrom > fTo)    { toast('시작일이 종료일보다 늦습니다', 'err'); return; }
     setLoading(true);
     try {
-      const { data, error } = await supabase.rpc('hq_sales_newrepeat', { p_from: fFrom, p_to: fTo });
-      if (error) throw error;
+      // PostgREST 1000행 제한 우회 — range 페이지네이션으로 전건 수집
+      const PAGE = 1000;
+      let all = [];
+      let start = 0;
+      while (true) {
+        const { data, error } = await supabase
+          .rpc('hq_sales_newrepeat', { p_from: fFrom, p_to: fTo })
+          .range(start, start + PAGE - 1);
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+        all.push(...data);
+        if (data.length < PAGE) break;
+        start += PAGE;
+      }
       // 매장매출만: 특판·테스트매장·강좌매출 제외
-      const filtered = (data || []).filter(r =>
+      const filtered = all.filter(r =>
         !isTestStore(r.store_name) && !isSpecialSalesStore(r.store_name) && r.payment !== '강좌매출'
       );
       setRows(filtered);

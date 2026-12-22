@@ -33,10 +33,21 @@ export default function SalesViewHub({ setPage }) {
     setLoading(true);
     try {
       // 매장매출 — 신규/재구매/비회원 구분 집계 RPC (매장/지점/일자/결제/구분별 사전집계)
-      const { data: nrData, error: nrErr } = await supabase
-        .rpc('hq_sales_newrepeat', { p_from: appliedFrom, p_to: appliedTo });
-      if (nrErr) throw nrErr;
-      setStoreRows((nrData || []).filter(r => !isTestStore(r.store_name)));  // 테스트매장 제외
+      // PostgREST 1000행 제한 우회 — range 페이지네이션으로 전건 수집
+      const NR_PAGE = 1000;
+      let nrAll = [];
+      let nrStart = 0;
+      while (true) {
+        const { data: nrData, error: nrErr } = await supabase
+          .rpc('hq_sales_newrepeat', { p_from: appliedFrom, p_to: appliedTo })
+          .range(nrStart, nrStart + NR_PAGE - 1);
+        if (nrErr) throw nrErr;
+        if (!nrData || nrData.length === 0) break;
+        nrAll.push(...nrData);
+        if (nrData.length < NR_PAGE) break;
+        nrStart += NR_PAGE;
+      }
+      setStoreRows(nrAll.filter(r => !isTestStore(r.store_name)));  // 테스트매장 제외
 
       // 특판매출
       const { data: bizData, error: bizErr } = await supabase.from('biz_sales')
