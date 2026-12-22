@@ -570,7 +570,7 @@ function BuyerAnalysisReport() {
   const [loading, setLoading]   = useState(false);
   const [searched, setSearched] = useState(false);
   const [applied, setApplied]   = useState({ from: '', to: '' });
-  const [show, setShow]         = useState({ nw: true, rp: true, gu: true }); // 그래프 표시 시리즈
+  const [show, setShow]         = useState({ nw: true, rp: false, gu: false }); // 그래프 표시 시리즈(단일 선택)
 
   const search = useCallback(async () => {
     if (!fFrom || !fTo) { toast('기간을 선택하세요', 'err'); return; }
@@ -741,7 +741,7 @@ function BuyerAnalysisReport() {
               <span style={{ fontSize: 11, color: 'var(--text3)' }}>세로 = 구매건수 · 가로 = 일자</span>
               <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
                 {[{ k: 'nw', label: '🆕 신규', c: CLR.nw }, { k: 'rp', label: '🔁 재구매', c: CLR.rp }, { k: 'gu', label: '👤 비회원', c: CLR.gu }].map(s => (
-                  <button key={s.k} type="button" onClick={() => setShow(v => ({ ...v, [s.k]: !v[s.k] }))}
+                  <button key={s.k} type="button" onClick={() => setShow({ nw: false, rp: false, gu: false, [s.k]: true })}
                     style={{ height: 30, padding: '0 12px', borderRadius: 'var(--radius)', fontSize: 12, fontWeight: 700, cursor: 'pointer',
                       border: `2px solid ${show[s.k] ? s.c : 'var(--border)'}`, background: show[s.k] ? s.c : '#fff', color: show[s.k] ? '#fff' : 'var(--text3)' }}>
                     {s.label}
