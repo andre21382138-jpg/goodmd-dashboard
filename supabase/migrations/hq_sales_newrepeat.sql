@@ -36,10 +36,13 @@ as $$
   ),
   firsts as (
     -- 기간 내 구매회원들의 "생애 최초 구매"(전체 이력·구매이력 포함) 1건만
-    select distinct on (f.customer_id) f.customer_id, f.id as first_id
-    from public.sales f
-    join cust c on c.customer_id = f.customer_id
-    order by f.customer_id, f.sold_at asc, f.id asc
+    -- 상관 서브쿼리 + 인덱스(customer_id, sold_at, id)로 회원당 1행만 조회(전체 이력 스캔 회피)
+    select c.customer_id,
+      (select f.id from public.sales f
+         where f.customer_id = c.customer_id
+         order by f.sold_at asc, f.id asc
+         limit 1) as first_id
+    from cust c
   )
   select
     p.store_name,
