@@ -574,10 +574,8 @@ function BuyerAnalysisReport() {
   const [show, setShow]         = useState({ nw: true, rp: false, gu: false }); // 건수 그래프 시리즈(단일 선택)
   const [showA, setShowA]       = useState({ nw: true, rp: false, gu: false }); // 매출액 그래프 시리즈(단일 선택)
 
-  // 월 범위 → RPC 전건 수집(1000행 제한 우회) + 매장매출만 필터
-  const fetchMonth = async (y, m) => { // m: 1~12
-    const from = `${y}-${pad(m)}-01`;
-    const to   = `${y}-${pad(m)}-${pad(new Date(y, m, 0).getDate())}`;
+  // 기간(from~to) RPC 전건 수집(1000행 제한 우회) + 매장매출만 필터
+  const fetchRange = async (from, to) => {
     const PAGE = 1000;
     let all = [], start = 0;
     while (true) {
@@ -590,10 +588,9 @@ function BuyerAnalysisReport() {
       if (data.length < PAGE) break;
       start += PAGE;
     }
-    const filtered = all.filter(r =>
+    return all.filter(r =>
       !isTestStore(r.store_name) && !isSpecialSalesStore(r.store_name) && r.payment !== '강좌매출'
     );
-    return { from, to, rows: filtered };
   };
 
   const runSearch = useCallback(async (targetYm) => {
@@ -603,15 +600,26 @@ function BuyerAnalysisReport() {
     try {
       // 선택월 포함 최근 5개월: m-4 … m (오래된→최신)
       const months = [4, 3, 2, 1, 0].map(off => { const d = new Date(y, m - 1 - off, 1); return { y: d.getFullYear(), m: d.getMonth() + 1 }; });
-      const fetched = [];
-      for (const mo of months) fetched.push(await fetchMonth(mo.y, mo.m)); // eslint-disable-line no-await-in-loop
-      const cur = fetched[fetched.length - 1];   // 선택월
-      const prev = fetched[fetched.length - 2];  // 전월(증감 기준)
-      setRows(cur.rows);
-      setPrevRows(prev.rows);
-      setMonthsData(fetched.map((fm, i) => ({ ym: `${months[i].y}-${pad(months[i].m)}`, rows: fm.rows })));
+      const first = months[0];
+      const fromAll = `${first.y}-${pad(first.m)}-01`;
+      const curFrom = `${y}-${pad(m)}-01`;
+      const curTo   = `${y}-${pad(m)}-${pad(new Date(y, m, 0).getDate())}`;
+      // 5개월을 한 번에 조회(윈도우 연산 1회) 후 월별 분해
+      const allRows = await fetchRange(fromAll, curTo);
+      const byYm = new Map();
+      for (const r of allRows) {
+        const key = String(r.sold_at).slice(0, 7);
+        if (!byYm.has(key)) byYm.set(key, []);
+        byYm.get(key).push(r);
+      }
+      const mdata = months.map(mo => { const key = `${mo.y}-${pad(mo.m)}`; return { ym: key, rows: byYm.get(key) || [] }; });
+      const curKey = `${y}-${pad(m)}`;
       const pm = months[months.length - 2];
-      setApplied({ from: cur.from, to: cur.to, prevYm: `${pm.y}-${pad(pm.m)}` });
+      const prevKey = `${pm.y}-${pad(pm.m)}`;
+      setRows(byYm.get(curKey) || []);
+      setPrevRows(byYm.get(prevKey) || []);
+      setMonthsData(mdata);
+      setApplied({ from: curFrom, to: curTo, prevYm: prevKey });
       setSearched(true);
     } catch (err) {
       toast('조회 실패: ' + (err.message || err), 'err');
@@ -793,21 +801,23 @@ function BuyerAnalysisReport() {
                 {trendStores.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
               </select>
             </div>
-            <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 24, height: 200, paddingTop: 8, overflowX: 'auto' }}>
-              {trend.map(t => {
-                const h = Math.round(t.rate / (maxRate * 1.15) * 150);
-                return (
-                  <div key={t.ym} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-                    <div style={{ fontSize: 15, fontWeight: 700, color: CLR.rp, fontFamily: 'var(--mono)' }}>{t.rate.toFixed(1)}%</div>
-                    <div style={{ width: 52, height: 150, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
-                      <div style={{ height: `${h}px`, background: CLR.rp, borderRadius: '4px 4px 0 0', minHeight: t.rate > 0 ? 3 : 0 }}
-                        title={`재구매 ${t.rp.toLocaleString()}건 / 회원 ${t.member.toLocaleString()}건`} />
+            <div style={{ overflowX: 'auto' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 28, paddingTop: 8, minWidth: 'min-content' }}>
+                {trend.map(t => {
+                  const h = Math.round(t.rate / (maxRate * 1.15) * 150);
+                  return (
+                    <div key={t.ym} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                      <div style={{ fontSize: 15, fontWeight: 700, color: CLR.rp, fontFamily: 'var(--mono)' }}>{t.rate.toFixed(1)}%</div>
+                      <div style={{ width: 52, height: 150, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
+                        <div style={{ height: `${h}px`, background: CLR.rp, borderRadius: '4px 4px 0 0', minHeight: t.rate > 0 ? 3 : 0 }}
+                          title={`재구매 ${t.rp.toLocaleString()}건 / 회원 ${t.member.toLocaleString()}건`} />
+                      </div>
+                      <div style={{ fontSize: 13, fontWeight: 700 }}>{Number(t.ym.slice(5))}월</div>
+                      <div style={{ fontSize: 9, color: 'var(--text3)' }}>{t.ym.slice(0, 4)}</div>
                     </div>
-                    <div style={{ fontSize: 13, fontWeight: 700 }}>{Number(t.ym.slice(5))}월</div>
-                    <div style={{ fontSize: 9, color: 'var(--text3)' }}>{t.ym.slice(0, 4)}</div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
             <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 6 }}>· 재구매율 = 재구매건수 ÷ 회원건수(신규+재구매)</div>
           </div>
