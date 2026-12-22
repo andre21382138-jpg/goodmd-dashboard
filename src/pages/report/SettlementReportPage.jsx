@@ -566,7 +566,8 @@ function BuyerAnalysisReport() {
   const [ym, setYm]             = useState(curYm);   // 선택 월 (YYYY-MM)
   const [rows, setRows]         = useState([]);
   const [prevRows, setPrevRows] = useState([]);      // 전월 데이터(증감 비교용)
-  const [trend, setTrend]       = useState([]);      // 월별 재구매율 추이(선택월 포함 3개월)
+  const [monthsData, setMonthsData] = useState([]);  // 재구매율 추이용 월별 원본(선택월 포함 5개월)
+  const [trendStore, setTrendStore] = useState('all'); // 추이 대상 매장(전체/개별)
   const [loading, setLoading]   = useState(false);
   const [searched, setSearched] = useState(false);
   const [applied, setApplied]   = useState({ from: '', to: '', prevYm: '' });
@@ -600,26 +601,17 @@ function BuyerAnalysisReport() {
     const [y, m] = useYm.split('-').map(Number);
     setLoading(true);
     try {
-      // 선택월 포함 최근 3개월: m-2, m-1, m (오래된→최신)
-      const months = [2, 1, 0].map(off => { const d = new Date(y, m - 1 - off, 1); return { y: d.getFullYear(), m: d.getMonth() + 1 }; });
+      // 선택월 포함 최근 5개월: m-4 … m (오래된→최신)
+      const months = [4, 3, 2, 1, 0].map(off => { const d = new Date(y, m - 1 - off, 1); return { y: d.getFullYear(), m: d.getMonth() + 1 }; });
       const fetched = [];
       for (const mo of months) fetched.push(await fetchMonth(mo.y, mo.m)); // eslint-disable-line no-await-in-loop
-      const cur = fetched[2];   // 선택월
-      const prev = fetched[1];  // 전월(증감 기준)
+      const cur = fetched[fetched.length - 1];   // 선택월
+      const prev = fetched[fetched.length - 2];  // 전월(증감 기준)
       setRows(cur.rows);
       setPrevRows(prev.rows);
-      // 월별 재구매율 = 재구매건수 ÷ 회원건수(신규+재구매)
-      const tr = fetched.map((fm, i) => {
-        let nw = 0, rp = 0;
-        for (const r of fm.rows) {
-          const cnt = Number(r.cnt) || 0;
-          if (r.klass === 'new') nw += cnt; else if (r.klass !== 'guest') rp += cnt;
-        }
-        const member = nw + rp;
-        return { ym: `${months[i].y}-${pad(months[i].m)}`, nw, rp, member, rate: member > 0 ? rp / member * 100 : 0 };
-      });
-      setTrend(tr);
-      setApplied({ from: cur.from, to: cur.to, prevYm: `${months[1].y}-${pad(months[1].m)}` });
+      setMonthsData(fetched.map((fm, i) => ({ ym: `${months[i].y}-${pad(months[i].m)}`, rows: fm.rows })));
+      const pm = months[months.length - 2];
+      setApplied({ from: cur.from, to: cur.to, prevYm: `${pm.y}-${pad(pm.m)}` });
       setSearched(true);
     } catch (err) {
       toast('조회 실패: ' + (err.message || err), 'err');
@@ -690,6 +682,27 @@ function BuyerAnalysisReport() {
 
   const pct = (part, whole) => (whole > 0 ? (part / whole * 100) : 0);
   const pctStr = (part, whole) => `${pct(part, whole).toFixed(1)}%`;
+
+  // 재구매율 추이(선택 매장 반영) — 재구매건수 ÷ 회원건수(신규+재구매)
+  const trend = useMemo(() => monthsData.map(md => {
+    let nw = 0, rp = 0;
+    for (const r of md.rows) {
+      if (trendStore !== 'all' && `${r.store_name || ''}|${r.branch_name || ''}` !== trendStore) continue;
+      const cnt = Number(r.cnt) || 0;
+      if (r.klass === 'new') nw += cnt; else if (r.klass !== 'guest') rp += cnt;
+    }
+    const member = nw + rp;
+    return { ym: md.ym, nw, rp, member, rate: member > 0 ? rp / member * 100 : 0 };
+  }), [monthsData, trendStore]);
+  // 추이 매장 선택 옵션(5개월 내 등장 매장)
+  const trendStores = useMemo(() => {
+    const m = new Map();
+    for (const md of monthsData) for (const r of md.rows) {
+      const key = `${r.store_name || ''}|${r.branch_name || ''}`;
+      if (!m.has(key)) m.set(key, `${r.store_name || ''} ${r.branch_name || ''}`.trim() || '(미지정)');
+    }
+    return Array.from(m.entries()).sort((a, b) => a[1].localeCompare(b[1], 'ko'));
+  }, [monthsData]);
   const maxRate = Math.max(1, ...trend.map(t => t.rate)); // 추이 그래프 스케일
 
   // 그래프에 표시할 시리즈 (토글)
@@ -771,11 +784,16 @@ function BuyerAnalysisReport() {
         <>
           {/* 월별 재구매율 추이 (최근 3개월) */}
           <div className="card">
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
-              <div className="card-label" style={{ padding: 0 }}>📈 월별 재구매율 추이 (전체매장)</div>
-              <span style={{ fontSize: 11, color: 'var(--text3)' }}>세로 = 재구매율 · 가로 = 월</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
+              <div className="card-label" style={{ padding: 0 }}>📈 월별 재구매율 추이</div>
+              <span style={{ fontSize: 11, color: 'var(--text3)' }}>세로 = 재구매율 · 가로 = 월 (최근 5개월)</span>
+              <select className="fsel" value={trendStore} onChange={e => setTrendStore(e.target.value)}
+                style={{ height: 32, marginLeft: 'auto', maxWidth: 240 }} title="매장 선택">
+                <option value="all">전체매장</option>
+                {trendStores.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+              </select>
             </div>
-            <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 32, height: 200, paddingTop: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 24, height: 200, paddingTop: 8, overflowX: 'auto' }}>
               {trend.map(t => {
                 const h = Math.round(t.rate / (maxRate * 1.15) * 150);
                 return (
