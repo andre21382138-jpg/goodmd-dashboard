@@ -564,9 +564,9 @@ function BuyerAnalysisReport() {
   const curYm = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
 
   const [ym, setYm]             = useState(curYm);   // 선택 월 (YYYY-MM)
-  const [rows, setRows]         = useState([]);
-  const [prevRows, setPrevRows] = useState([]);      // 전월 데이터(증감 비교용)
-  const [monthsData, setMonthsData] = useState([]);  // 재구매율 추이용 월별 원본(선택월 포함 5개월)
+  const [rows, setRows]         = useState([]);      // 선택월: 일자×매장×결제×구분
+  const [monthRows, setMonthRows] = useState([]);    // 5개월: 매장×월×구분 (추이/전월비교)
+  const [trendMonths, setTrendMonths] = useState([]); // 추이 월축(YYYY-MM 5개)
   const [trendStore, setTrendStore] = useState('all'); // 추이 대상 매장(전체/개별)
   const [loading, setLoading]   = useState(false);
   const [searched, setSearched] = useState(false);
@@ -593,33 +593,42 @@ function BuyerAnalysisReport() {
     );
   };
 
+  // 월별(매장×월×구분) 집계 — 추이/전월비교용 (가벼움)
+  const fetchMonthly = async (from, to) => {
+    const PAGE = 1000;
+    let all = [], start = 0;
+    while (true) {
+      const { data, error } = await supabase
+        .rpc('hq_sales_newrepeat_monthly', { p_from: from, p_to: to })
+        .range(start, start + PAGE - 1);
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+      all.push(...data);
+      if (data.length < PAGE) break;
+      start += PAGE;
+    }
+    return all.filter(r => !isTestStore(r.store_name) && !isSpecialSalesStore(r.store_name));
+  };
+
   const runSearch = useCallback(async (targetYm) => {
     const useYm = targetYm || ym;
     const [y, m] = useYm.split('-').map(Number);
     setLoading(true);
     try {
-      // 선택월 포함 최근 5개월: m-4 … m (오래된→최신)
-      const months = [4, 3, 2, 1, 0].map(off => { const d = new Date(y, m - 1 - off, 1); return { y: d.getFullYear(), m: d.getMonth() + 1 }; });
-      const first = months[0];
-      const fromAll = `${first.y}-${pad(first.m)}-01`;
+      // 선택월 포함 최근 5개월(YYYY-MM, 오래된→최신)
+      const months = [4, 3, 2, 1, 0].map(off => { const d = new Date(y, m - 1 - off, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; });
+      const fromAll = `${months[0]}-01`;
       const curFrom = `${y}-${pad(m)}-01`;
       const curTo   = `${y}-${pad(m)}-${pad(new Date(y, m, 0).getDate())}`;
-      // 5개월을 한 번에 조회(윈도우 연산 1회) 후 월별 분해
-      const allRows = await fetchRange(fromAll, curTo);
-      const byYm = new Map();
-      for (const r of allRows) {
-        const key = String(r.sold_at).slice(0, 7);
-        if (!byYm.has(key)) byYm.set(key, []);
-        byYm.get(key).push(r);
-      }
-      const mdata = months.map(mo => { const key = `${mo.y}-${pad(mo.m)}`; return { ym: key, rows: byYm.get(key) || [] }; });
-      const curKey = `${y}-${pad(m)}`;
-      const pm = months[months.length - 2];
-      const prevKey = `${pm.y}-${pad(pm.m)}`;
-      setRows(byYm.get(curKey) || []);
-      setPrevRows(byYm.get(prevKey) || []);
-      setMonthsData(mdata);
-      setApplied({ from: curFrom, to: curTo, prevYm: prevKey });
+      // 선택월 일자 상세 + 5개월 월별집계 병렬 조회
+      const [curRows, mRows] = await Promise.all([
+        fetchRange(curFrom, curTo),
+        fetchMonthly(fromAll, curTo),
+      ]);
+      setRows(curRows);
+      setMonthRows(mRows);
+      setTrendMonths(months);
+      setApplied({ from: curFrom, to: curTo, prevYm: months[months.length - 2] });
       setSearched(true);
     } catch (err) {
       toast('조회 실패: ' + (err.message || err), 'err');
@@ -692,25 +701,26 @@ function BuyerAnalysisReport() {
   const pctStr = (part, whole) => `${pct(part, whole).toFixed(1)}%`;
 
   // 재구매율 추이(선택 매장 반영) — 재구매건수 ÷ 회원건수(신규+재구매)
-  const trend = useMemo(() => monthsData.map(md => {
+  const trend = useMemo(() => trendMonths.map(k => {
     let nw = 0, rp = 0;
-    for (const r of md.rows) {
+    for (const r of monthRows) {
+      if (r.ym !== k) continue;
       if (trendStore !== 'all' && `${r.store_name || ''}|${r.branch_name || ''}` !== trendStore) continue;
       const cnt = Number(r.cnt) || 0;
       if (r.klass === 'new') nw += cnt; else if (r.klass !== 'guest') rp += cnt;
     }
     const member = nw + rp;
-    return { ym: md.ym, nw, rp, member, rate: member > 0 ? rp / member * 100 : 0 };
-  }), [monthsData, trendStore]);
+    return { ym: k, nw, rp, member, rate: member > 0 ? rp / member * 100 : 0 };
+  }), [monthRows, trendMonths, trendStore]);
   // 추이 매장 선택 옵션(5개월 내 등장 매장)
   const trendStores = useMemo(() => {
     const m = new Map();
-    for (const md of monthsData) for (const r of md.rows) {
+    for (const r of monthRows) {
       const key = `${r.store_name || ''}|${r.branch_name || ''}`;
       if (!m.has(key)) m.set(key, `${r.store_name || ''} ${r.branch_name || ''}`.trim() || '(미지정)');
     }
     return Array.from(m.entries()).sort((a, b) => a[1].localeCompare(b[1], 'ko'));
-  }, [monthsData]);
+  }, [monthRows]);
   const maxRate = Math.max(1, ...trend.map(t => t.rate)); // 추이 그래프 스케일
 
   // 그래프에 표시할 시리즈 (토글)
@@ -732,10 +742,11 @@ function BuyerAnalysisReport() {
     return v.toLocaleString();
   };
 
-  // 전월 매장별 집계(증감 비교용)
+  // 전월 매장별 집계(증감 비교용) — 월별집계(monthRows)의 전월분
   const prevMap = useMemo(() => {
     const m = new Map();
-    for (const r of prevRows) {
+    for (const r of monthRows) {
+      if (r.ym !== applied.prevYm) continue;
       const key = `${r.store_name || ''}|${r.branch_name || ''}`;
       const g = m.get(key) || { nw: 0, rp: 0, gu: 0 };
       const amt = Math.round(Number(r.amt) || 0);
@@ -744,15 +755,16 @@ function BuyerAnalysisReport() {
     }
     for (const g of m.values()) { g.member = g.nw + g.rp; g.total = g.nw + g.rp + g.gu; }
     return m;
-  }, [prevRows]);
+  }, [monthRows, applied]);
   const prevTotals = useMemo(() => {
     let nw = 0, rp = 0, gu = 0;
-    for (const r of prevRows) {
+    for (const r of monthRows) {
+      if (r.ym !== applied.prevYm) continue;
       const amt = Math.round(Number(r.amt) || 0);
       if (r.klass === 'new') nw += amt; else if (r.klass === 'guest') gu += amt; else rp += amt;
     }
     return { nw, rp, gu, member: nw + rp, total: nw + rp + gu };
-  }, [prevRows]);
+  }, [monthRows, applied]);
   const EMPTY_PREV = { nw: 0, rp: 0, gu: 0, member: 0, total: 0 };
 
   // 전월대비 증감 표기
