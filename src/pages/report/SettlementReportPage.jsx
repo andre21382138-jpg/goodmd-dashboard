@@ -561,57 +561,64 @@ function BuyerAnalysisReport() {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const f = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const todayStr = f(now);
-  const monthStart = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-01`; // 당월 1일
+  const curYm = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
 
-  const [fFrom, setFFrom] = useState(monthStart);
-  const [fTo, setFTo]     = useState(todayStr);
-  const [rows, setRows]   = useState([]);
+  const [ym, setYm]             = useState(curYm);   // 선택 월 (YYYY-MM)
+  const [rows, setRows]         = useState([]);
+  const [prevRows, setPrevRows] = useState([]);      // 전월 데이터(증감 비교용)
   const [loading, setLoading]   = useState(false);
   const [searched, setSearched] = useState(false);
-  const [applied, setApplied]   = useState({ from: '', to: '' });
+  const [applied, setApplied]   = useState({ from: '', to: '', prevYm: '' });
   const [show, setShow]         = useState({ nw: true, rp: false, gu: false }); // 건수 그래프 시리즈(단일 선택)
   const [showA, setShowA]       = useState({ nw: true, rp: false, gu: false }); // 매출액 그래프 시리즈(단일 선택)
 
-  const search = useCallback(async () => {
-    if (!fFrom || !fTo) { toast('기간을 선택하세요', 'err'); return; }
-    if (fFrom > fTo)    { toast('시작일이 종료일보다 늦습니다', 'err'); return; }
+  // 월 범위 → RPC 전건 수집(1000행 제한 우회) + 매장매출만 필터
+  const fetchMonth = async (y, m) => { // m: 1~12
+    const from = `${y}-${pad(m)}-01`;
+    const to   = `${y}-${pad(m)}-${pad(new Date(y, m, 0).getDate())}`;
+    const PAGE = 1000;
+    let all = [], start = 0;
+    while (true) {
+      const { data, error } = await supabase
+        .rpc('hq_sales_newrepeat', { p_from: from, p_to: to })
+        .range(start, start + PAGE - 1);
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+      all.push(...data);
+      if (data.length < PAGE) break;
+      start += PAGE;
+    }
+    const filtered = all.filter(r =>
+      !isTestStore(r.store_name) && !isSpecialSalesStore(r.store_name) && r.payment !== '강좌매출'
+    );
+    return { from, to, rows: filtered };
+  };
+
+  const runSearch = useCallback(async (targetYm) => {
+    const useYm = targetYm || ym;
+    const [y, m] = useYm.split('-').map(Number);
     setLoading(true);
     try {
-      // PostgREST 1000행 제한 우회 — range 페이지네이션으로 전건 수집
-      const PAGE = 1000;
-      let all = [];
-      let start = 0;
-      while (true) {
-        const { data, error } = await supabase
-          .rpc('hq_sales_newrepeat', { p_from: fFrom, p_to: fTo })
-          .range(start, start + PAGE - 1);
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-        all.push(...data);
-        if (data.length < PAGE) break;
-        start += PAGE;
-      }
-      // 매장매출만: 특판·테스트매장·강좌매출 제외
-      const filtered = all.filter(r =>
-        !isTestStore(r.store_name) && !isSpecialSalesStore(r.store_name) && r.payment !== '강좌매출'
-      );
-      setRows(filtered);
-      setApplied({ from: fFrom, to: fTo });
+      const cur = await fetchMonth(y, m);
+      const pd  = new Date(y, m - 2, 1); // 전월
+      const prev = await fetchMonth(pd.getFullYear(), pd.getMonth() + 1);
+      setRows(cur.rows);
+      setPrevRows(prev.rows);
+      setApplied({ from: cur.from, to: cur.to, prevYm: `${pd.getFullYear()}-${pad(pd.getMonth() + 1)}` });
       setSearched(true);
     } catch (err) {
       toast('조회 실패: ' + (err.message || err), 'err');
     }
     setLoading(false);
-  }, [fFrom, fTo]);
+  }, [ym]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const setRange = (type) => {
-    if (type === 'thismonth') { setFFrom(monthStart); setFTo(todayStr); }
-    else if (type === 'lastmonth') {
-      const first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-      const last  = new Date(now.getFullYear(), now.getMonth(), 0);
-      setFFrom(f(first)); setFTo(f(last));
-    }
+  const shiftMonth = (delta) => {
+    const [y, m] = ym.split('-').map(Number);
+    const d = new Date(y, m - 1 + delta, 1);
+    const nm = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+    if (nm > curYm) return;
+    setYm(nm);
+    runSearch(nm);
   };
 
   // 통합 집계
@@ -689,32 +696,60 @@ function BuyerAnalysisReport() {
     return v.toLocaleString();
   };
 
-  const quickBtn = (active) => ({
-    height: 32, padding: '0 10px', border: '2px solid', borderRadius: 'var(--radius)',
-    fontSize: 11, fontWeight: 700, cursor: 'pointer',
-    borderColor: active ? 'var(--accent)' : 'var(--border)',
-    background: active ? '#fff3e0' : '#fff', color: active ? 'var(--accent)' : 'var(--text2)',
-  });
+  // 전월 매장별 집계(증감 비교용)
+  const prevMap = useMemo(() => {
+    const m = new Map();
+    for (const r of prevRows) {
+      const key = `${r.store_name || ''}|${r.branch_name || ''}`;
+      const g = m.get(key) || { nw: 0, rp: 0, gu: 0 };
+      const amt = Math.round(Number(r.amt) || 0);
+      if (r.klass === 'new') g.nw += amt; else if (r.klass === 'guest') g.gu += amt; else g.rp += amt;
+      m.set(key, g);
+    }
+    for (const g of m.values()) { g.member = g.nw + g.rp; g.total = g.nw + g.rp + g.gu; }
+    return m;
+  }, [prevRows]);
+  const prevTotals = useMemo(() => {
+    let nw = 0, rp = 0, gu = 0;
+    for (const r of prevRows) {
+      const amt = Math.round(Number(r.amt) || 0);
+      if (r.klass === 'new') nw += amt; else if (r.klass === 'guest') gu += amt; else rp += amt;
+    }
+    return { nw, rp, gu, member: nw + rp, total: nw + rp + gu };
+  }, [prevRows]);
+  const EMPTY_PREV = { nw: 0, rp: 0, gu: 0, member: 0, total: 0 };
+
+  // 전월대비 증감 표기
+  const Delta = ({ cur, prev }) => {
+    const d = cur - prev;
+    if (!d) return <span style={{ color: 'var(--text3)' }}>±0</span>;
+    const up = d > 0;
+    return (
+      <span title={`전월대비 ${up ? '+' : '-'}${won(Math.abs(d))}원`}
+        style={{ color: up ? '#2e7d32' : '#c62828', fontFamily: 'var(--mono)', whiteSpace: 'nowrap' }}>
+        {up ? '▲' : '▼'}{wonShort(Math.abs(d))}
+      </span>
+    );
+  };
 
   return (
     <div>
-      {/* 기간 선택 */}
+      {/* 월 선택 */}
       <div className="card">
-        <div className="card-label">📅 기간 선택</div>
-        <div className="fbar" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <input type="date" className="fsel" value={fFrom} onChange={e => setFFrom(e.target.value)} title="시작일" />
-          <span style={{ fontSize: 12, color: 'var(--text3)' }}>~</span>
-          <input type="date" className="fsel" value={fTo} onChange={e => setFTo(e.target.value)} title="종료일" />
-          <button style={quickBtn(fFrom === monthStart && fTo === todayStr)} onClick={() => setRange('thismonth')}>당월</button>
-          <button style={quickBtn(false)} onClick={() => setRange('lastmonth')}>전월</button>
-          <button className="btn btn-p" onClick={search} disabled={loading} style={{ minWidth: 90 }}>
+        <div className="card-label">📅 월 선택</div>
+        <div className="fbar" style={{ flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <button className="btn-ghost" onClick={() => shiftMonth(-1)} disabled={loading}>◀ 이전달</button>
+          <input type="month" className="fsel" value={ym} max={curYm}
+            onChange={e => { if (e.target.value) setYm(e.target.value); }} style={{ maxWidth: 170 }} />
+          <button className="btn-ghost" onClick={() => shiftMonth(1)} disabled={loading || ym >= curYm}>다음달 ▶</button>
+          <button className="btn btn-p" onClick={() => runSearch()} disabled={loading} style={{ minWidth: 90 }}>
             {loading ? <span className="spinner" /> : '🔍 조회'}
           </button>
         </div>
       </div>
 
       {!searched ? (
-        <div className="card"><div className="empty" style={{ padding: '32px 0' }}>기간을 선택하고 조회하세요</div></div>
+        <div className="card"><div className="empty" style={{ padding: '32px 0' }}>월을 선택하고 조회하세요</div></div>
       ) : rows.length === 0 ? (
         <div className="card"><div className="empty" style={{ padding: '32px 0' }}>해당 기간 매장매출이 없습니다</div></div>
       ) : (
@@ -864,7 +899,7 @@ function BuyerAnalysisReport() {
 
           {/* 매장별 */}
           <div className="card" style={{ padding: 0 }}>
-            <div className="card-label" style={{ padding: '16px 20px 8px' }}>🏬 매장별 회원/비회원 매출 ({byStore.length}곳)</div>
+            <div className="card-label" style={{ padding: '16px 20px 8px' }}>🏬 매장별 회원/비회원 매출 ({byStore.length}곳) <span style={{ fontWeight: 400, fontSize: 11, color: 'var(--text3)' }}>· 금액 아래 전월({applied.prevYm}) 대비 증감</span></div>
             <div className="twrap">
               <table>
                 <thead>
@@ -882,18 +917,32 @@ function BuyerAnalysisReport() {
                   </tr>
                 </thead>
                 <tbody>
-                  {byStore.map(g => (
+                  {byStore.map(g => {
+                    const pv = prevMap.get(g.key) || EMPTY_PREV;
+                    return (
                     <tr key={g.key}>
                       <td style={{ fontWeight: 600 }}>{g.label}</td>
-                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>{won(g.nw)}</td>
-                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>{won(g.rp)}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>
+                        {won(g.nw)}<div style={{ fontSize: 10, marginTop: 1 }}><Delta cur={g.nw} prev={pv.nw} /></div>
+                      </td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>
+                        {won(g.rp)}<div style={{ fontSize: 10, marginTop: 1 }}><Delta cur={g.rp} prev={pv.rp} /></div>
+                      </td>
                       <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: 700 }}>
-                        {won(g.member)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(g.member, g.total)}</span>
+                        {won(g.member)}
+                        <div style={{ fontSize: 10, marginTop: 1 }}>
+                          <span style={{ color: 'var(--text3)' }}>{pctStr(g.member, g.total)}</span> <Delta cur={g.member} prev={pv.member} />
+                        </div>
                       </td>
                       <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.gu }}>
-                        {won(g.gu)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(g.gu, g.total)}</span>
+                        {won(g.gu)}
+                        <div style={{ fontSize: 10, marginTop: 1 }}>
+                          <span style={{ color: 'var(--text3)' }}>{pctStr(g.gu, g.total)}</span> <Delta cur={g.gu} prev={pv.gu} />
+                        </div>
                       </td>
-                      <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: 700 }}>{won(g.total)}</td>
+                      <td className="r" style={{ fontFamily: 'var(--mono)', fontWeight: 700 }}>
+                        {won(g.total)}<div style={{ fontSize: 10, marginTop: 1 }}><Delta cur={g.total} prev={pv.total} /></div>
+                      </td>
                       <td>
                         <div style={{ display: 'flex', height: 12, borderRadius: 3, overflow: 'hidden', border: '1px solid var(--border)' }}>
                           <div style={{ width: `${pct(g.nw, g.total)}%`, background: CLR.nw }} />
@@ -902,14 +951,15 @@ function BuyerAnalysisReport() {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                   <tr style={{ background: '#fafafa', fontWeight: 700 }}>
                     <td style={{ textAlign: 'right' }}>합계</td>
-                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>{won(totals.nw)}</td>
-                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>{won(totals.rp)}</td>
-                    <td className="r" style={{ fontFamily: 'var(--mono)' }}>{won(totals.member)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(totals.member, totals.total)}</span></td>
-                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.gu }}>{won(totals.gu)}<span style={{ fontSize: 10, color: 'var(--text3)', marginLeft: 4 }}>{pctStr(totals.gu, totals.total)}</span></td>
-                    <td className="r" style={{ fontFamily: 'var(--mono)' }}>{won(totals.total)}</td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.nw }}>{won(totals.nw)}<div style={{ fontSize: 10, marginTop: 1 }}><Delta cur={totals.nw} prev={prevTotals.nw} /></div></td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.rp }}>{won(totals.rp)}<div style={{ fontSize: 10, marginTop: 1 }}><Delta cur={totals.rp} prev={prevTotals.rp} /></div></td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)' }}>{won(totals.member)}<div style={{ fontSize: 10, marginTop: 1 }}><span style={{ color: 'var(--text3)' }}>{pctStr(totals.member, totals.total)}</span> <Delta cur={totals.member} prev={prevTotals.member} /></div></td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)', color: CLR.gu }}>{won(totals.gu)}<div style={{ fontSize: 10, marginTop: 1 }}><span style={{ color: 'var(--text3)' }}>{pctStr(totals.gu, totals.total)}</span> <Delta cur={totals.gu} prev={prevTotals.gu} /></div></td>
+                    <td className="r" style={{ fontFamily: 'var(--mono)' }}>{won(totals.total)}<div style={{ fontSize: 10, marginTop: 1 }}><Delta cur={totals.total} prev={prevTotals.total} /></div></td>
                     <td />
                   </tr>
                 </tbody>
