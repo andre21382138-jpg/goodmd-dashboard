@@ -570,6 +570,7 @@ function BuyerAnalysisReport() {
   const [loading, setLoading]   = useState(false);
   const [searched, setSearched] = useState(false);
   const [applied, setApplied]   = useState({ from: '', to: '' });
+  const [show, setShow]         = useState({ nw: true, rp: true, gu: true }); // 그래프 표시 시리즈
 
   const search = useCallback(async () => {
     if (!fFrom || !fTo) { toast('기간을 선택하세요', 'err'); return; }
@@ -611,21 +612,28 @@ function BuyerAnalysisReport() {
     return { nw, rp, gu, member, total };
   }, [rows]);
 
-  // 월별 집계
-  const monthly = useMemo(() => {
-    const m = new Map();
+  // 일자별 구매건수 집계 (신규/재구매/비회원) — 조회기간 전 일자 채움
+  const daily = useMemo(() => {
+    const m = new Map(); // date -> {date, nw, rp, gu}
     for (const r of rows) {
-      const ym = String(r.sold_at).slice(0, 7);
-      if (!ym) continue;
-      const amt = Math.round(Number(r.amt) || 0);
-      const g = m.get(ym) || { ym, nw: 0, rp: 0, gu: 0 };
-      if (r.klass === 'new') g.nw += amt; else if (r.klass === 'guest') g.gu += amt; else g.rp += amt;
-      m.set(ym, g);
+      const d = String(r.sold_at).slice(0, 10);
+      if (!d) continue;
+      const cnt = Number(r.cnt) || 0;
+      const g = m.get(d) || { date: d, nw: 0, rp: 0, gu: 0 };
+      if (r.klass === 'new') g.nw += cnt; else if (r.klass === 'guest') g.gu += cnt; else g.rp += cnt;
+      m.set(d, g);
     }
-    return Array.from(m.values())
-      .map(g => ({ ...g, total: g.nw + g.rp + g.gu }))
-      .sort((a, b) => a.ym.localeCompare(b.ym));
-  }, [rows]);
+    if (applied.from && applied.to) {
+      const out = [];
+      const end = applied.to;
+      for (let dt = new Date(applied.from + 'T00:00:00'); f(dt) <= end; dt.setDate(dt.getDate() + 1)) {
+        const key = f(dt);
+        out.push(m.get(key) || { date: key, nw: 0, rp: 0, gu: 0 });
+      }
+      return out;
+    }
+    return Array.from(m.values()).sort((a, b) => a.date.localeCompare(b.date));
+  }, [rows, applied]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 매장별 집계
   const byStore = useMemo(() => {
@@ -644,15 +652,14 @@ function BuyerAnalysisReport() {
 
   const pct = (part, whole) => (whole > 0 ? (part / whole * 100) : 0);
   const pctStr = (part, whole) => `${pct(part, whole).toFixed(1)}%`;
-  const maxMonth = useMemo(() => Math.max(1, ...monthly.map(m => m.total)), [monthly]);
 
-  const Legend = () => (
-    <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 11, fontWeight: 600 }}>
-      <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><i style={{ width: 11, height: 11, borderRadius: 2, background: CLR.nw, display: 'inline-block' }} />신규 회원구매</span>
-      <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><i style={{ width: 11, height: 11, borderRadius: 2, background: CLR.rp, display: 'inline-block' }} />재구매</span>
-      <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><i style={{ width: 11, height: 11, borderRadius: 2, background: CLR.gu, display: 'inline-block' }} />비회원구매</span>
-    </div>
-  );
+  // 그래프에 표시할 시리즈 (토글)
+  const selKeys = ['nw', 'rp', 'gu'].filter(k => show[k]);
+  const daySum = (d) => selKeys.reduce((s, k) => s + d[k], 0);
+  const maxCount = useMemo(() => Math.max(1, ...daily.map(daySum)), [daily, show]); // eslint-disable-line react-hooks/exhaustive-deps
+  const CHART_H = 180;
+
+  const labelOf = (k) => (k === 'nw' ? '신규' : k === 'rp' ? '재구매' : '비회원');
 
   const quickBtn = (active) => ({
     height: 32, padding: '0 10px', border: '2px solid', borderRadius: 'var(--radius)',
@@ -697,45 +704,82 @@ function BuyerAnalysisReport() {
               <div style={{ width: `${pct(totals.rp, totals.total)}%`, background: CLR.rp }} title={`재구매 ${pctStr(totals.rp, totals.total)}`} />
               <div style={{ width: `${pct(totals.gu, totals.total)}%`, background: CLR.gu }} title={`비회원 ${pctStr(totals.gu, totals.total)}`} />
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
-              {[
-                { label: '🧑‍🤝‍🧑 회원매출', amt: totals.member, color: 'var(--text)', sub: `${pctStr(totals.member, totals.total)}` },
-                { label: '🆕 신규 회원구매', amt: totals.nw, color: CLR.nw, sub: `${pctStr(totals.nw, totals.total)}` },
-                { label: '🔁 재구매', amt: totals.rp, color: CLR.rp, sub: `${pctStr(totals.rp, totals.total)}` },
-                { label: '👤 비회원매출', amt: totals.gu, color: CLR.gu, sub: `${pctStr(totals.gu, totals.total)}` },
-              ].map(c => (
-                <div key={c.label} style={{ background: '#fafafa', border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '12px 14px' }}>
-                  <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text2)', marginBottom: 6 }}>{c.label}</div>
-                  <div style={{ fontSize: 17, fontWeight: 700, fontFamily: 'var(--mono)', color: c.color }}>{won(c.amt)}원</div>
-                  <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 2, fontFamily: 'var(--mono)' }}>{c.sub}</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,2fr) minmax(0,1fr)', gap: 10 }}>
+              {/* 회원매출 — 신규 / 재구매 */}
+              <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '12px 14px', background: '#fafafa' }}>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text)' }}>🧑‍🤝‍🧑 회원매출</span>
+                  <span style={{ fontSize: 18, fontWeight: 700, fontFamily: 'var(--mono)' }}>{won(totals.member)}원</span>
+                  <span style={{ fontSize: 11, color: 'var(--text3)', fontFamily: 'var(--mono)' }}>전체 {pctStr(totals.member, totals.total)}</span>
                 </div>
-              ))}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div style={{ background: '#fff', border: `1px solid ${CLR.nw}44`, borderRadius: 'var(--radius)', padding: '10px 12px' }}>
+                    <div style={{ fontSize: 11, fontWeight: 700, color: CLR.nw, marginBottom: 4 }}>🆕 신규</div>
+                    <div style={{ fontSize: 16, fontWeight: 700, fontFamily: 'var(--mono)', color: CLR.nw }}>{won(totals.nw)}원</div>
+                    <div style={{ fontSize: 10.5, color: 'var(--text3)', marginTop: 2, fontFamily: 'var(--mono)' }}>전체 {pctStr(totals.nw, totals.total)} · 회원 중 {pctStr(totals.nw, totals.member)}</div>
+                  </div>
+                  <div style={{ background: '#fff', border: `1px solid ${CLR.rp}44`, borderRadius: 'var(--radius)', padding: '10px 12px' }}>
+                    <div style={{ fontSize: 11, fontWeight: 700, color: CLR.rp, marginBottom: 4 }}>🔁 재구매</div>
+                    <div style={{ fontSize: 16, fontWeight: 700, fontFamily: 'var(--mono)', color: CLR.rp }}>{won(totals.rp)}원</div>
+                    <div style={{ fontSize: 10.5, color: 'var(--text3)', marginTop: 2, fontFamily: 'var(--mono)' }}>전체 {pctStr(totals.rp, totals.total)} · 회원 중 {pctStr(totals.rp, totals.member)}</div>
+                  </div>
+                </div>
+              </div>
+              {/* 비회원매출 */}
+              <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius)', padding: '12px 14px', background: '#fafafa', display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: CLR.gu, marginBottom: 6 }}>👤 비회원매출</div>
+                <div style={{ fontSize: 20, fontWeight: 700, fontFamily: 'var(--mono)', color: CLR.gu }}>{won(totals.gu)}원</div>
+                <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 2, fontFamily: 'var(--mono)' }}>전체 {pctStr(totals.gu, totals.total)}</div>
+              </div>
             </div>
           </div>
 
-          {/* 월별 그래프 */}
+          {/* 일자별 구매건수 그래프 */}
           <div className="card">
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 12, gap: 10, flexWrap: 'wrap' }}>
-              <div className="card-label" style={{ padding: 0 }}>📊 월별 구매 구성 (신규 / 재구매 / 비회원)</div>
-              <div style={{ marginLeft: 'auto' }}><Legend /></div>
+              <div className="card-label" style={{ padding: 0 }}>📊 일자별 구매건수</div>
+              <span style={{ fontSize: 11, color: 'var(--text3)' }}>세로 = 구매건수 · 가로 = 일자</span>
+              <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+                {[{ k: 'nw', label: '🆕 신규', c: CLR.nw }, { k: 'rp', label: '🔁 재구매', c: CLR.rp }, { k: 'gu', label: '👤 비회원', c: CLR.gu }].map(s => (
+                  <button key={s.k} type="button" onClick={() => setShow(v => ({ ...v, [s.k]: !v[s.k] }))}
+                    style={{ height: 30, padding: '0 12px', borderRadius: 'var(--radius)', fontSize: 12, fontWeight: 700, cursor: 'pointer',
+                      border: `2px solid ${show[s.k] ? s.c : 'var(--border)'}`, background: show[s.k] ? s.c : '#fff', color: show[s.k] ? '#fff' : 'var(--text3)' }}>
+                    {s.label}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div style={{ display: 'flex', gap: 14, alignItems: 'flex-end', overflowX: 'auto', paddingBottom: 6, minHeight: 200 }}>
-              {monthly.map(m => {
-                const h = Math.round(pct(m.total, maxMonth) * 1.6); // 최대 160px
-                const seg = (v, bg) => v > 0 ? <div style={{ height: `${Math.round(h * (v / (m.total || 1)))}px`, background: bg, minHeight: v > 0 ? 2 : 0 }} title={`${won(v)}원`} /> : null;
-                return (
-                  <div key={m.ym} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, minWidth: 54 }}>
-                    <div style={{ fontSize: 10, fontFamily: 'var(--mono)', color: 'var(--text3)' }}>{won(m.total)}</div>
-                    <div style={{ width: 40, height: 160, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', borderRadius: 4, overflow: 'hidden', background: '#f2f2f2' }}>
-                      {seg(m.nw, CLR.nw)}
-                      {seg(m.rp, CLR.rp)}
-                      {seg(m.gu, CLR.gu)}
-                    </div>
-                    <div style={{ fontSize: 11, fontWeight: 700 }}>{m.ym.slice(2).replace('-', '.')}</div>
-                  </div>
-                );
-              })}
-            </div>
+            {selKeys.length === 0 ? (
+              <div className="empty" style={{ padding: '24px 0' }}>표시할 항목(신규/재구매/비회원)을 선택하세요</div>
+            ) : (
+              <>
+                <div style={{ display: 'flex', gap: 2, alignItems: 'flex-end', overflowX: 'auto', paddingBottom: 6 }}>
+                  {daily.map(d => {
+                    const sum = daySum(d);
+                    const seg = (k, bg) => (show[k] && d[k] > 0)
+                      ? <div key={k} style={{ height: `${Math.round(d[k] / maxCount * CHART_H)}px`, background: bg, minHeight: 2 }} title={`${d.date} · ${labelOf(k)} ${d[k]}건`} />
+                      : null;
+                    const dd = Number(d.date.slice(8, 10));
+                    const xLabel = dd === 1 ? `${Number(d.date.slice(5, 7))}/1` : dd;
+                    return (
+                      <div key={d.date} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, minWidth: 14, flex: '1 0 14px' }}>
+                        <div style={{ fontSize: 9, fontFamily: 'var(--mono)', color: 'var(--text3)', height: 11 }}>{sum > 0 ? sum : ''}</div>
+                        <div style={{ width: '100%', maxWidth: 24, height: CHART_H, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', borderRadius: 3, overflow: 'hidden', background: '#f4f4f4' }} title={`${d.date} · 합 ${sum}건`}>
+                          {seg('nw', CLR.nw)}
+                          {seg('rp', CLR.rp)}
+                          {seg('gu', CLR.gu)}
+                        </div>
+                        <div style={{ fontSize: 9, color: dd === 1 ? 'var(--accent)' : 'var(--text3)', fontWeight: dd === 1 ? 700 : 400, whiteSpace: 'nowrap' }}>{xLabel}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 8 }}>
+                  선택 항목 합계: <b style={{ fontFamily: 'var(--mono)' }}>{daily.reduce((s, d) => s + daySum(d), 0).toLocaleString()}</b>건
+                  {' '}({selKeys.map(labelOf).join(' + ')})
+                </div>
+              </>
+            )}
           </div>
 
           {/* 매장별 */}
