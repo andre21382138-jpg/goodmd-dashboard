@@ -566,6 +566,7 @@ function BuyerAnalysisReport() {
   const [ym, setYm]             = useState(curYm);   // 선택 월 (YYYY-MM)
   const [rows, setRows]         = useState([]);
   const [prevRows, setPrevRows] = useState([]);      // 전월 데이터(증감 비교용)
+  const [trend, setTrend]       = useState([]);      // 월별 재구매율 추이(선택월 포함 3개월)
   const [loading, setLoading]   = useState(false);
   const [searched, setSearched] = useState(false);
   const [applied, setApplied]   = useState({ from: '', to: '', prevYm: '' });
@@ -599,12 +600,26 @@ function BuyerAnalysisReport() {
     const [y, m] = useYm.split('-').map(Number);
     setLoading(true);
     try {
-      const cur = await fetchMonth(y, m);
-      const pd  = new Date(y, m - 2, 1); // 전월
-      const prev = await fetchMonth(pd.getFullYear(), pd.getMonth() + 1);
+      // 선택월 포함 최근 3개월: m-2, m-1, m (오래된→최신)
+      const months = [2, 1, 0].map(off => { const d = new Date(y, m - 1 - off, 1); return { y: d.getFullYear(), m: d.getMonth() + 1 }; });
+      const fetched = [];
+      for (const mo of months) fetched.push(await fetchMonth(mo.y, mo.m)); // eslint-disable-line no-await-in-loop
+      const cur = fetched[2];   // 선택월
+      const prev = fetched[1];  // 전월(증감 기준)
       setRows(cur.rows);
       setPrevRows(prev.rows);
-      setApplied({ from: cur.from, to: cur.to, prevYm: `${pd.getFullYear()}-${pad(pd.getMonth() + 1)}` });
+      // 월별 재구매율 = 재구매매출 ÷ 회원매출(신규+재구매)
+      const tr = fetched.map((fm, i) => {
+        let nw = 0, rp = 0;
+        for (const r of fm.rows) {
+          const amt = Math.round(Number(r.amt) || 0);
+          if (r.klass === 'new') nw += amt; else if (r.klass !== 'guest') rp += amt;
+        }
+        const member = nw + rp;
+        return { ym: `${months[i].y}-${pad(months[i].m)}`, nw, rp, member, rate: member > 0 ? rp / member * 100 : 0 };
+      });
+      setTrend(tr);
+      setApplied({ from: cur.from, to: cur.to, prevYm: `${months[1].y}-${pad(months[1].m)}` });
       setSearched(true);
     } catch (err) {
       toast('조회 실패: ' + (err.message || err), 'err');
@@ -617,8 +632,7 @@ function BuyerAnalysisReport() {
     const d = new Date(y, m - 1 + delta, 1);
     const nm = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
     if (nm > curYm) return;
-    setYm(nm);
-    runSearch(nm);
+    setYm(nm); // 선택만 변경 — 결과는 '조회' 버튼으로
   };
 
   // 통합 집계
@@ -676,6 +690,7 @@ function BuyerAnalysisReport() {
 
   const pct = (part, whole) => (whole > 0 ? (part / whole * 100) : 0);
   const pctStr = (part, whole) => `${pct(part, whole).toFixed(1)}%`;
+  const maxRate = Math.max(1, ...trend.map(t => t.rate)); // 추이 그래프 스케일
 
   // 그래프에 표시할 시리즈 (토글)
   const selKeys = ['nw', 'rp', 'gu'].filter(k => show[k]);
@@ -754,6 +769,31 @@ function BuyerAnalysisReport() {
         <div className="card"><div className="empty" style={{ padding: '32px 0' }}>해당 기간 매장매출이 없습니다</div></div>
       ) : (
         <>
+          {/* 월별 재구매율 추이 (최근 3개월) */}
+          <div className="card">
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
+              <div className="card-label" style={{ padding: 0 }}>📈 월별 재구매율 추이 (전체매장)</div>
+              <span style={{ fontSize: 11, color: 'var(--text3)' }}>세로 = 재구매율 · 가로 = 월</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 32, height: 200, paddingTop: 8 }}>
+              {trend.map(t => {
+                const h = Math.round(t.rate / (maxRate * 1.15) * 150);
+                return (
+                  <div key={t.ym} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                    <div style={{ fontSize: 15, fontWeight: 700, color: CLR.rp, fontFamily: 'var(--mono)' }}>{t.rate.toFixed(1)}%</div>
+                    <div style={{ width: 52, height: 150, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
+                      <div style={{ height: `${h}px`, background: CLR.rp, borderRadius: '4px 4px 0 0', minHeight: t.rate > 0 ? 3 : 0 }}
+                        title={`재구매 ${won(t.rp)}원 / 회원 ${won(t.member)}원`} />
+                    </div>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{Number(t.ym.slice(5))}월</div>
+                    <div style={{ fontSize: 9, color: 'var(--text3)' }}>{t.ym.slice(0, 4)}</div>
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 6 }}>· 재구매율 = 재구매매출 ÷ 회원매출(신규+재구매)</div>
+          </div>
+
           {/* 통합 요약 */}
           <div className="card">
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 4, flexWrap: 'wrap' }}>
