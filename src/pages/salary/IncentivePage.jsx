@@ -444,6 +444,7 @@ function SalaryConditionTab({ profile }) {
   const [histTarget, setHistTarget] = useState(null);
   const [history,   setHistory]   = useState([]);
   const [histLoading, setHistLoading] = useState(false);
+  const [dlLoading, setDlLoading] = useState(false);
 
   const fetchMembers = useCallback(async () => {
     setLoading(true);
@@ -466,6 +467,57 @@ function SalaryConditionTab({ profile }) {
     if (fJob)    r = r.filter(m => m.job_title===fJob);
     return r;
   }, [members, fStore, fBranch, fJob]);
+
+  const downloadExcel = async () => {
+    if (!filtered.length) { toast('내보낼 근무자가 없습니다', 'err'); return; }
+    setDlLoading(true);
+    try {
+      const ExcelJS = (await import('exceljs')).default;
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('급여조건', { views: [{ showGridLines: false }] });
+      const FONT = { name: '맑은 고딕', size: 10 };
+      const BORDER = { top:{style:'thin'}, left:{style:'thin'}, right:{style:'thin'}, bottom:{style:'thin'} };
+      const ACC = '_-* #,##0_-;\\-* #,##0_-;_-* "-"_-;_-@_-';
+      const headers = ['점포','지점','소속','직급','이름','연락처','급여방법','기본급여','금·토·일 추가'];
+      const widths  = [14, 14, 14, 10, 12, 16, 10, 13, 14];
+      widths.forEach((w,i) => { ws.getColumn(i+1).width = w; });
+
+      const hr = ws.getRow(1); hr.height = 22;
+      headers.forEach((t,i) => {
+        const c = hr.getCell(i+1);
+        c.value = t; c.font = { ...FONT, bold:true };
+        c.alignment = { horizontal:'center', vertical:'center' };
+        c.border = BORDER;
+        c.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFEFEFEF' } };
+      });
+
+      filtered.forEach((m, idx) => {
+        const row = ws.getRow(idx+2); row.height = 17;
+        const vals = [
+          m.store?.department || '', m.store?.branch || '', m.affiliation || '',
+          m.job_title || '', m.display_name || m.name || '', m.phone || '',
+          m.salary_type || '', Number(m.salary) || 0, Number(m.extra_pay) || 0,
+        ];
+        vals.forEach((v,i) => {
+          const c = row.getCell(i+1);
+          c.value = v; c.font = FONT; c.border = BORDER;
+          if (i <= 6) c.alignment = { horizontal: i===4 ? 'center' : 'left', vertical:'center' };
+          else { c.numFmt = ACC; c.alignment = { horizontal:'right', vertical:'center' }; }
+        });
+      });
+      ws.views = [{ state:'frozen', ySplit:1 }];
+
+      const buf = await wb.xlsx.writeBuffer();
+      const blob = new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const today = new Date(Date.now() + 9*3600*1000).toISOString().slice(0,10);
+      const a = document.createElement('a');
+      a.href = url; a.download = `급여조건_${today}.xlsx`; a.click(); URL.revokeObjectURL(url);
+    } catch (err) {
+      toast('엑셀 생성 실패: ' + (err.message || err), 'err');
+    }
+    setDlLoading(false);
+  };
 
   const startEdit = (m) => {
     setEditing(m.id);
@@ -559,7 +611,12 @@ function SalaryConditionTab({ profile }) {
             <option value="부매니저">부매니저</option>
           </select>
           {(fStore||fBranch||fJob) && <button className="btn-ghost" onClick={() => { setFStore(''); setFBranch(''); setFJob(''); }}>✕ 초기화</button>}
-          <div className="fbar-right"><span className="fresult">근무자 <b>{filtered.length}</b>명</span></div>
+          <div className="fbar-right" style={{display:'flex', gap:10, alignItems:'center'}}>
+            <span className="fresult">근무자 <b>{filtered.length}</b>명</span>
+            <button className="btn btn-p" onClick={downloadExcel} disabled={dlLoading || loading}>
+              {dlLoading ? <span className="spinner"/> : '📥 급여조건 엑셀'}
+            </button>
+          </div>
         </div>
         {loading ? <div className="empty"><span className="spinner"/></div> : (
           <div className="twrap">
